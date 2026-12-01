@@ -432,17 +432,18 @@ def _detector_rows(img, rectify: bool = True, clean_stamps: bool = True):
 
 
 LLM_OFF = "❌ ไม่ช่วย (OCR อย่างเดียว)"
-LLM_SMALL = "🐣 Gemma เล็ก (เร็ว, ไม่ต้องใช้ GPU)"
-LLM_ON = "🤖 Gemma ใหญ่ (แม่นกว่า, ต้องมี GPU)"
-_LLM_OLD_ON = "🤖 ให้ Gemma ช่วยตรวจคำ"
+LLM_ON = "🐣 ให้ Gemma ช่วยตรวจคำ"
+_LLM_OLD_ON = ("🤖 ให้ Gemma ช่วยตรวจคำ", "🐣 Gemma เล็ก (เร็ว, ไม่ต้องใช้ GPU)")
 
 
 def _llm_wanted(v) -> bool:
-    return v is True or v in (LLM_ON, LLM_SMALL, _LLM_OLD_ON)
+    return v is True or v == LLM_ON or v in _LLM_OLD_ON
 
 
 def _llm_kind(v) -> str:
-    return "small" if v == LLM_SMALL else "big"
+    # the app uses only our small trained checker (Gemma 3 270M, 133 MB, CPU) - the same one as the Chrome
+    # extension and the mobile app. The 10 GB teacher (lao_ocr.llm_correct.Corrector) was only for training it.
+    return "small"
 
 
 def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markdown=False, rectify=True,
@@ -497,7 +498,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
             if fix:
                 rows_cells = [[(fix.get(t, t), b) for t, b in cells] for cells in rows_cells]
                 recognized_lines = ["   ".join(t for t, _ in cells) for cells in rows_cells]
-            llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma{' เล็ก' if _NB.kind == 'small' else ''} แก้ {n_fix} คำ"
+            llm_tag = " | 🐣 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🐣 Gemma แก้ {n_fix} คำ"
         lh = info["line_height"]
         plain_text = format_blocks_text(rows_cells, kept_blocks, line_height=lh) if rows_cells else "\n".join(recognized_lines)
         if read_watermark and info.get("watermark_mask") is not None:
@@ -547,7 +548,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
     if _NB.store is not None:
         fix, n_fix = _llm_fix_texts(recognized_lines)
         recognized_lines = [fix.get(t, t) for t in recognized_lines]
-        llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma{' เล็ก' if _NB.kind == 'small' else ''} แก้ {n_fix} คำ"
+        llm_tag = " | 🐣 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🐣 Gemma แก้ {n_fix} คำ"
     text = "\n".join(recognized_lines)
     bill_html = check_bill(text).to_html()
     n = len(page.lines)
@@ -913,9 +914,9 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                     )
                     md_input = gr.Checkbox(value=False, label="📑 อ่านเป็นตาราง / หัวข้อ (Markdown)")
                     llm_input = gr.Radio(
-                        choices=[LLM_OFF, LLM_SMALL, LLM_ON], value=LLM_OFF, interactive=LAO_LM is not None,
-                        label="🤖 ผู้ช่วยตรวจคำ Gemma (AI)",
-                        info="Gemma เลือกคำที่ถูกจากตัวเลือกของ OCR เท่านั้น และเปลี่ยนเมื่อมั่นใจมาก • เล็ก = 133 MB ใช้ CPU (ตัวเดียวกับ Extension / แอปมือถือ) • ใหญ่ = ต้องมี GPU ~10 GB, ครั้งแรกโหลด ~10 วิ",
+                        choices=[LLM_OFF, LLM_ON], value=LLM_OFF, interactive=LAO_LM is not None,
+                        label="🐣 ผู้ช่วยตรวจคำ Gemma (AI ในเครื่อง)",
+                        info="Gemma ตัวเล็กที่เราฝึกเอง (133 MB, ใช้ CPU, Offline) เลือกคำที่ถูกจากตัวเลือกของ OCR เท่านั้น และเปลี่ยนเมื่อมั่นใจ ≥ 95% • ตัวเดียวกับ Extension และแอปมือถือ",
                     )
                     with gr.Row():
                         submit_btn = gr.Button("🚀 สแกน", variant="primary", size="lg", scale=3)
