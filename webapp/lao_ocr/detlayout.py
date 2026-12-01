@@ -164,7 +164,7 @@ def read_rows_with_boxes(img: np.ndarray, rgb: bool = True, rectify: bool = True
     """
     eng = _engine()
     from runtime.line_engine import crop_line, line_height, page_skew
-    from .doc_filters import filter_non_text_boxes, group_rows_multipage_blocks, remove_stamps_and_watermarks
+    from .doc_filters import drop_faint_boxes, merge_orphan_marks, filter_non_text_boxes, group_rows_multipage_blocks, remove_stamps_and_watermarks
     from .rectify import RectifyInfo, rectify_page, rotate_bound, straighten_line_crop
 
     work = img
@@ -205,6 +205,8 @@ def read_rows_with_boxes(img: np.ndarray, rgb: bool = True, rectify: bool = True
 
     boxes = filter_non_text_boxes(boxes)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    boxes = merge_orphan_marks(boxes)       # tone marks / vowels split off as their own "line"
+    boxes = drop_faint_boxes(gray, boxes)   # show-through from the back of the page, scan ghosts
     H, W = gray.shape
     rows = []
     row_blocks = []

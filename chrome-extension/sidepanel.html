@@ -35,9 +35,9 @@
   <main class="container">
     <div id="promoStrip" class="promo-strip">
       <div id="promoTags" class="promo-tags">
-        <span class="promo-pill">⚡ ໄວ Offline 100%</span>
-        <span class="promo-pill">🎯 ແມ່ນຍຳ 99.9%</span>
-        <span class="promo-pill">📚 ບໍ່ຈຳກັດເອກະສານ (A4/ໜັງສື/ຕາຕະລາງ/ລາຍມື)</span>
+        <span class="promo-pill">⚡ Offline 100%</span>
+        <span class="promo-pill">🔒 ຂໍ້ມູນບໍ່ອອກຈາກເຄື່ອງ</span>
+        <span class="promo-pill">📚 A4 / ໜັງສື / ໃບບິນ / PDF</span>
       </div>
       <div id="livePerf" class="live-perf" hidden>
         <div class="perf-cell"><span id="perfTimeLbl" class="perf-lbl">⚡ ຄວາມໄວ</span><b id="perfTime">-</b></div>
@@ -83,10 +83,10 @@
           <button class="seg-btn" data-lang="thai" title="ภาษาไทย (Thai Master R1)">🇹🇭 ไทย</button>
         </div>
         <div class="seg-group" id="layoutPills" role="group" title="รูปแบบการจัดหน้า">
-          <button class="seg-btn active" data-layout="paragraph" title="จัดย่อหน้าอัตโนมัติ">📝</button>
-          <button class="seg-btn" data-layout="exact" title="ตรงตามแถวต้นฉบับ">📄</button>
-          <button class="seg-btn" data-layout="markdown" title="ตาราง / Markdown">📊</button>
-          <button class="seg-btn" data-layout="two_col" title="2 คอลัมน์">📰</button>
+          <button class="seg-btn active" data-layout="paragraph" title="จัดย่อหน้าอัตโนมัติ / ຈັດຍ່ອໜ້າອັດຕະໂນມັດ">📝 ຍ່ອໜ້າ</button>
+          <button class="seg-btn" data-layout="exact" title="ตรงตามแถวต้นฉบับ / ຕາມແຖວຕົ້ນສະບັບ">📄 ຕາມແຖວ</button>
+          <button class="seg-btn" data-layout="markdown" title="ตาราง / Markdown">📊 ຕາຕະລາງ</button>
+          <button class="seg-btn" data-layout="two_col" title="2 คอลัมน์ / 2 ຖັນ">📰 2 ຖັນ</button>
         </div>
         <label class="a4-chip" title="โหมดสแกนกระดาษ A4 (ปรับแสง/เรียงลำดับ)">
           <input id="a4Toggle" type="checkbox" checked />
@@ -137,6 +137,8 @@
           <button id="fontIncBtn" class="btn-font" title="เพิ่มขนาดตัวอักษร">A+</button>
         </div>
       </div>
+      <details class="style-details">
+      <summary>🎨 ຟອນ ແລະ ຮູບແບບຕົວອັກສອນ (ໂຕໜາ / ໂຕອຽງ)</summary>
       <div class="style-toolbar">
         <select id="fontSelect" class="font-select" title="เลือกฟอนต์มาตรฐาน">
           <option value="'Phetsarath OT', 'Leelawadee UI', sans-serif" selected>🔤 Phetsarath OT (ลาวมาตรฐาน)</option>
@@ -164,6 +166,7 @@
           </span>
         </div>
       </div>
+      </details>
       <div id="metaInfo" class="meta"></div>
       <div id="workspaceGrid" class="workspace-grid mode-split">
         <div id="origPane" class="orig-pane">
@@ -195,7 +198,7 @@
       </div>
       <div id="toast" class="toast" hidden></div>
       <div class="credit-footer">
-        <span>Lao: MaeBounme R15 • Thai (Free): Thai R2 + พระไตรปิฎก</span>
+        <span>Lao: MaeBounme R20 • Thai (Free): Thai R2 + พระไตรปิฎก</span>
         <button id="openCreditsBtn" class="link-btn">ℹ️ รายละเอียดโมเดล</button>
       </div>
     </section>
@@ -220,13 +223,13 @@
     <div class="modal">
       <h2>ℹ️ ข้อมูลและเครดิตโมเดล AI</h2>
       <div class="credit-item">
-        <b>🇱🇦 ໂມເດລພາສາລາວ (MaeBounme Lao-OCR v1.5 — Round 15 All-Conditions Master)</b>
+        <b>🇱🇦 ໂມເດລພາສາລາວ (MaeBounme Lao-OCR — Round 20, 343 ຟອນ)</b>
         <ul class="credit-list">
           <li><b>สถาปัตยกรรม:</b> PP-OCRv6 Small + SVTR Transformer (11.83 MB FP32, 595 classes)</li>
           <li><b>จำนวนการ Fine-tune:</b> <b>15 รอบต่อเนื่อง</b> (หนังสือ/PDF + A4 + ลายมือ + ใบบิลเปื้อน + สระบน-ล่างสูง/<b>ຂ-ຊ</b> + <b>6 โหมดเอกสารจริง + กระดาษพับ/คลื่น + บรรทัดชิด/ห่าง</b>)</li>
           <li><b>ฟอนต์ที่ใช้ฝึก:</b> ฟอนต์ลาว Unicode <b>348 แบบ</b> + <b>Phetsarath OT มาตรฐาน</b></li>
           <li><b>ระบบเสริม Offline:</b> ดัดแถวเอียง/เป็นคลื่นอัตโนมัติ + <b>คลังคำศัพท์ลาว 33,604 คำ</b> แก้คำผิดอัตโนมัติ</li>
-          <li><b>ความแม่นยำ (Round 15):</b> หนังสือลาว <b>99.97%</b> • PDF ราชการ <b>99.80%</b> • สระล่าง ຸ ູ ຼ <b>99.48%</b> • ฟอนต์ใหม่ <b>98.18%</b> • ลายมือ <b>97.3%</b> • EN <b>100%</b></li>
+          <li><b>ความแม่นยำที่วัดจริง (R20, 1 ธ.ค. 2026):</b> หนังสือลาว <b>99.99%</b> • PDF ราชการ <b>99.94%</b> • เอกสารจริง <b>99.4%</b> • คำศัพท์เฉพาะ <b>99.0%</b> • ฟอนต์ที่ไม่เคยเห็น <b>95.2%</b> (ระดับตัวอักษร)</li>
           <li><b>สัญญาอนุญาต:</b> Open-Source (Apache-2.0) 🕊️ อุทิศแด่ แม่บุญมี</li>
         </ul>
       </div>
@@ -276,6 +279,7 @@
   <script src="lib/pdf.min.js"></script>
   <script src="i18n.js"></script>
   <script src="licensing.js"></script>
+  <script src="lao_syllable.js"></script>
   <script src="ocr_engine.js"></script>
   <script src="sidepanel.js"></script>
 </body>

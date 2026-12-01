@@ -10,8 +10,10 @@ from PIL import Image
 import onnxruntime as ort
 import gradio as gr
 
+ROOT = Path(__file__).resolve().parent  # must exist before the Thai model search below
+
 from lao_ocr.core import Codec
-from lao_ocr.layout import is_junk_line, segment_page, to_tensor
+from lao_ocr.layout import best_width_probs, is_junk_line, segment_page, to_tensor
 from lao_ocr.bill_checker import check_bill
 try:
     from lao_ocr.thai_fusion import OpenThai22Rec, fuse_thai_reading
@@ -45,10 +47,10 @@ for _td in THAI_MODEL_CANDIDATES:
         except Exception as _texc:
             print("Dedicated Thai model failed:", _texc)
 
-ROOT = Path(__file__).resolve().parent
 # Prefer newly trained Tri-lingual model (Lao + Thai + English)
 # First existing model wins: newest training first.
 MODEL_CANDIDATES = [
+    ROOT / "runs" / "gpu-lao-r20-full" / "onnx",                # Round 20: full document pages, all 343 fonts (best = epoch 59)
     ROOT / "runs" / "gpu-lao-r18-allfonts-5000" / "onnx",       # Round 18: ALL 343 Lao Fonts Equal-Quota (5,000+ / Font)
     ROOT / "runs" / "gpu-lao-r17-skew-screen" / "onnx",         # Round 17: Extreme Skew Camera + Simulated Screen-Photo
     ROOT / "runs" / "gpu-lao-r16-overnight-subvowel" / "onnx",  # Round 16: Extreme Sub-Vowel (ຸ ູ ຼ) & Tall-Mark Mastery
@@ -252,6 +254,42 @@ except Exception as exc:  # the app still works without it
     LAO_LM = None
 
 
+# Optional Gemma word corrector (lao_ocr/llm_correct.py): while a page is read with it switched on, every Lao
+# line's n-best readings are collected here, then the teacher picks among them (or keeps the OCR word).
+import threading as _threading
+_NB = _threading.local()
+_LLM = {"obj": None, "err": None}
+_LLM_LOCK = _threading.Lock()
+
+
+def _llm_corrector():
+    with _LLM_LOCK:
+        if _LLM["obj"] is None and _LLM["err"] is None:
+            try:
+                import torch  # noqa: F401  (CUDA)
+                from lao_ocr.llm_correct import Corrector
+                _LLM["obj"] = Corrector()
+            except Exception as exc:  # no GPU / model missing: OCR still works without it
+                _LLM["err"] = str(exc)
+                print("Gemma corrector not loaded:", exc)
+        return _LLM["obj"]
+
+
+def _llm_fix_texts(texts):
+    """-> ({old_line: new_line}, number of changed words) for the lines read since _NB.store was opened"""
+    store = getattr(_NB, "store", None)
+    _NB.store = None
+    if not store:
+        return {}, 0
+    cor = _llm_corrector()
+    if cor is None:
+        return {}, -1
+    keys = [t for t in dict.fromkeys(texts) if t in store]
+    changes = []
+    new = cor.correct([store[k] for k in keys], log=changes.append)
+    return {k: v for k, v in zip(keys, new) if v != k}, len(changes)
+
+
 def _probs(logits: np.ndarray) -> np.ndarray:
     if logits.min() >= 0 and abs(float(logits.sum(-1).mean()) - 1) < 0.01:
         return logits
@@ -284,34 +322,42 @@ def _recognize(gray_crop: np.ndarray, lang: str = LANG_AUTO, use_lm: bool = True
             text, _, _ = fuse_thai_reading(text, mean_conf, gray_crop, OT22_THAI, fallback_below=0.92)
         return text.strip()
 
-    logits = _infer(to_tensor(gray_crop))[0]
+    # probabilities of the most confident line width (crowded lines are re-read stretched,
+    # see lao_ocr.layout.best_width_probs).  Masking is done on probabilities (set to 0):
+    # the old code wrote -1e9 into probabilities and softmaxed them a second time, which
+    # flattened every distribution handed to the Lao word helper in Lao / Lao+EN mode.
+    probs = best_width_probs(lambda x: _probs(_infer(x)[0]), gray_crop)
     block = LANG_MODES.get(lang)
     if block is not None:
-        logits = logits.copy()
-        logits[:, block] = -1e9
-    text = codec.decode(logits.argmax(-1).tolist())
+        probs = probs.copy()
+        probs[:, block] = 0.0
+    text = codec.decode(probs.argmax(-1).tolist())
     if use_lm and LAO_LM is not None:
         n_lao = sum("\u0e80" <= c <= "\u0eff" for c in text)
         n_thai = sum("\u0e00" <= c <= "\u0e7f" for c in text)
         if n_lao and n_lao >= n_thai:  # the model was trained on Lao text only
-            p = _probs(logits)
-            if block is None:
-                p = p.copy()
-                p[:, _IS_THAI] = 0.0
-            return beam_decode(p, codec.chars, LAO_LM, normalize=lambda t: t.replace("ໍ\u0eb2", "ຳ").strip())
+            p = probs.copy()
+            p[:, _IS_THAI] = 0.0
+            norm_fn = lambda t: t.replace("ໍ\u0eb2", "ຳ").strip()
+            store = getattr(_NB, "store", None)
+            if store is not None:  # Gemma corrector on: keep the 6 best readings of this line
+                nb = beam_decode(p, codec.chars, LAO_LM, normalize=norm_fn, nbest=6)
+                store[nb[0][0]] = nb
+                return nb[0][0]
+            return beam_decode(p, codec.chars, LAO_LM, normalize=norm_fn)
     if block is None:  # auto: a line that comes out with BOTH Lao and Thai is re-read in its majority script
         n_lao = sum("\u0e80" <= c <= "\u0eff" for c in text)
         n_thai = sum("\u0e00" <= c <= "\u0e7f" for c in text)
         if n_lao and n_thai:
-            masked = logits.copy()
-            masked[:, _IS_THAI if n_lao >= n_thai else _IS_LAO] = -1e9
+            masked = probs.copy()
+            masked[:, _IS_THAI if n_lao >= n_thai else _IS_LAO] = 0.0
             text = codec.decode(masked.argmax(-1).tolist())
     # Dual-Recognizer Thai Fusion: if line is Thai and confidence < 0.92, let OpenThai 2.2 verify!
     if OT22_THAI is not None and fuse_thai_reading is not None:
         n_lao = sum("\u0e80" <= c <= "\u0eff" for c in text)
         n_thai = sum("\u0e00" <= c <= "\u0e7f" for c in text)
         if n_thai > 0 and n_thai >= n_lao:
-            p = _probs(logits)
+            p = probs
             idxs = p.argmax(-1).tolist()
             confs, prev = [], None
             for t_i, idx in enumerate(idxs):
@@ -380,8 +426,16 @@ def _detector_rows(img, rectify: bool = True, clean_stamps: bool = True):
     return (rows, info) if rows else None
 
 
+LLM_OFF = "❌ ไม่ช่วย (OCR อย่างเดียว)"
+LLM_ON = "🤖 ให้ Gemma ช่วยตรวจคำ"
+
+
+def _llm_wanted(v) -> bool:
+    return v is True or v == LLM_ON
+
+
 def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markdown=False, rectify=True,
-            clean_stamps=True, read_watermark=False):
+            clean_stamps=True, read_watermark=False, llm_fix=False):
     """Single-pass unified OCR: returns (plain_text, md_text, bill_html, lat_str, char_count, res_str, rectified_img)."""
     if input_image is None:
         return (
@@ -401,6 +455,8 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
     # Works for both a single line crop and a whole page: the page is rectified,
     # filtered (stamps/watermarks/icons), split into multi-page columns if needed,
     # and each line goes to the recognizer ONCE.
+    _NB.store = {} if (_llm_wanted(llm_fix) and use_lm) else None
+    llm_tag = ""
     det_rows = _detector_rows(input_image, rectify=rectify, clean_stamps=clean_stamps)
     if det_rows is not None:  # learned text detector: photos, tilt, columns, tables
         from lao_ocr.doc_filters import format_blocks_text, read_watermark_layer
@@ -424,6 +480,12 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
                 _queue_lines([k[0] for k in keep], [k[1] for k in keep])
             except Exception as exc:
                 print("could not keep lines:", exc)
+        if _NB.store is not None:
+            fix, n_fix = _llm_fix_texts([t for cells in rows_cells for t, _ in cells])
+            if fix:
+                rows_cells = [[(fix.get(t, t), b) for t, b in cells] for cells in rows_cells]
+                recognized_lines = ["   ".join(t for t, _ in cells) for cells in rows_cells]
+            llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma แก้ {n_fix} คำ"
         lh = info["line_height"]
         plain_text = format_blocks_text(rows_cells, kept_blocks, line_height=lh) if rows_cells else "\n".join(recognized_lines)
         if read_watermark and info.get("watermark_mask") is not None:
@@ -443,7 +505,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
         rect_tag = f" | 📐 {info.get('rectify_summary', '')}" if rectify and info.get("rectify_summary") else ""
         n_blk = info.get("num_blocks", 1)
         blk_tag = f" | 📄 แยก {n_blk} คอลัมน์/หน้า" if n_blk > 1 else ""
-        mode_str = f"เอกสาร ({len(rows)} แถว, {info['boxes']} กล่องข้อความ){blk_tag} | ตัวตรวจจับข้อความ | สูงบรรทัด ~{lh:.0f}px{rect_tag}"
+        mode_str = f"เอกสาร ({len(rows)} แถว, {info['boxes']} กล่องข้อความ){blk_tag} | ตัวตรวจจับข้อความ | สูงบรรทัด ~{lh:.0f}px{rect_tag}{llm_tag}"
         char_count = f"{len(plain_text)} ตัวอักษร ({mode_str})"
         if lh and lh < 14:
             char_count = "⚠️ ภาพความละเอียดต่ำ: บรรทัดสูงเพียง ~%.0f px — ถ้าอ่านผิดมาก ให้ใช้ภาพที่ละเอียดกว่า\n" % lh + char_count
@@ -470,6 +532,10 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
         gray = cv2.cvtColor(input_image, cv2.COLOR_RGB2GRAY) if input_image.ndim == 3 else input_image
         recognized_lines = [_recognize(gray, lang, use_lm)]
 
+    if _NB.store is not None:
+        fix, n_fix = _llm_fix_texts(recognized_lines)
+        recognized_lines = [fix.get(t, t) for t in recognized_lines]
+        llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma แก้ {n_fix} คำ"
     text = "\n".join(recognized_lines)
     bill_html = check_bill(text).to_html()
     n = len(page.lines)
@@ -477,6 +543,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
     mode_str += f" | ตัวอักษรสูง ~{page.char_height:.0f}px"
     if rectify and page.rectify_summary:
         mode_str += f" | 📐 {page.rectify_summary}"
+    mode_str += llm_tag
 
     latency_ms = (time.time() - t0) * 1000
     char_count = f"{len(text)} ตัวอักษร ({mode_str})"
@@ -539,7 +606,8 @@ def _pages_from_files(paths, page_range: str = ""):
             yield name, cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def run_batch(files, lang=LANG_AUTO, use_lm=True, keep_lines=False, page_range="", rectify=True, progress=gr.Progress()):
+def run_batch(files, lang=LANG_AUTO, use_lm=True, keep_lines=False, page_range="", rectify=True, llm_fix=False,
+              progress=gr.Progress()):
     if not files:
         return "กรุณาเลือกไฟล์ภาพหรือ PDF ก่อน (เลือกได้หลายไฟล์พร้อมกัน)", None, "-"
     t0 = time.time()
@@ -550,7 +618,7 @@ def run_batch(files, lang=LANG_AUTO, use_lm=True, keep_lines=False, page_range="
         if isinstance(img, str):
             parts.append(f"===== {label} =====\n[{img}]")
             continue
-        text, _, _, _, info, _, _ = run_ocr(img, lang, use_lm, keep_lines, rectify=rectify)
+        text, _, _, _, info, _, _ = run_ocr(img, lang, use_lm, keep_lines, rectify=rectify, llm_fix=llm_fix)
         if info.startswith("⚠️"):
             warnings.append(label)
         parts.append(f"===== {label} =====\n{text}")
@@ -629,10 +697,42 @@ _WEB_FONTS = {
 _TOK_RE = _re.compile(r"([0-9໐-໙๐-๙]+(?:[.,:/\-][0-9໐-໙๐-๙]+)*)|([A-Za-z]+(?:['’\-][A-Za-z]+)*)")
 
 
+_HL_LEX = []
+_HL_STYLE = {   # kind -> (css, label for the legend / tooltip)
+    "bad": ("background:#fecaca;border-bottom:2px solid #dc2626;", "ສະຫຼະ/ວັນນະຍຸດ ວາງຜິດບ່ອນ"),
+    "typo": ("background:#fed7aa;border-bottom:2px solid #ea580c;", "ຄຳທີ່ມັກສະກົດຜິດ"),
+    "cut": ("background:#e9d5ff;border-bottom:2px dashed #7c3aed;", "ຄຳຖືກຕັດ/ບໍ່ຄົບ (ຂອບແຖວ)"),
+    "unknown": ("background:#fef9c3;border-bottom:1px dotted #ca8a04;", "ບໍ່ມີໃນວັດຈະນານຸກົມ (ອາດເປັນຊື່)"),
+}
+
+
+def _hl_lex():
+    if not _HL_LEX:
+        try:
+            from lao_ocr.llm_data import Lex
+            _HL_LEX.append(Lex())
+        except Exception as exc:   # noqa: BLE001
+            print("highlight lexicon not loaded:", exc)
+            _HL_LEX.append(None)
+    return _HL_LEX[0]
+
+
+def _suspects(text: str, unknown: bool):
+    try:
+        from lao_ocr.lao_syllable import suspect_spans
+        return suspect_spans(text, _hl_lex(), unknown=unknown)
+    except Exception as exc:   # noqa: BLE001
+        print("highlight failed:", exc)
+        return []
+
+
 def render_proofread_html(text: str, font_label: str, font_sz: int,
                           main_b: bool, main_i: bool,
                           num_b: bool, num_i: bool,
-                          en_b: bool, en_i: bool) -> str:
+                          en_b: bool, en_i: bool,
+                          hl_on: bool = True, hl_unknown: bool = True) -> str:
+    """Coloured proofreading view. hl_on: highlight words to check (impossible marks, known misspellings,
+    words cut at the line edge, words not in the lexicon); hover shows the reason and suggested fixes."""
     fam = _WEB_FONTS.get(font_label, _WEB_FONTS["Phetsarath OT (ลาวมาตรฐาน)"])
     if not text:
         return (
@@ -643,20 +743,41 @@ def render_proofread_html(text: str, font_label: str, font_sz: int,
     st_main = f"color:#0f172a;font-weight:{'700' if main_b else '400'};font-style:{'italic' if main_i else 'normal'};"
     st_num = f"color:#c2410c;font-weight:{'700' if num_b else '400'};font-style:{'italic' if num_i else 'normal'};"
     st_en = f"color:#1d4ed8;font-weight:{'700' if en_b else '400'};font-style:{'italic' if en_i else 'normal'};"
-    parts = []
-    last = 0
+    base = [st_main] * len(text)
     for m in _TOK_RE.finditer(text):
-        if m.start() > last:
-            parts.append(f'<span style="{st_main}">{_html.escape(text[last:m.start()])}</span>')
-        if m.group(1):
-            parts.append(f'<span style="{st_num}">{_html.escape(m.group(1))}</span>')
+        st = st_num if m.group(1) else st_en
+        for i in range(m.start(), m.end()):
+            base[i] = st
+    hl = [None] * len(text)          # (span id, kind, tooltip)
+    counts = {}
+    if hl_on:
+        for sid, (a, b, kind, sugg) in enumerate(_suspects(text, hl_unknown)):
+            tip = _HL_STYLE[kind][1] + (" → " + " / ".join(sugg) if sugg else "")
+            counts[kind] = counts.get(kind, 0) + 1
+            for i in range(a, b):
+                hl[i] = (sid, kind, tip)
+    parts = []
+    i = 0
+    while i < len(text):
+        j = i + 1
+        while j < len(text) and base[j] == base[i] and hl[j] == hl[i]:
+            j += 1
+        chunk = _html.escape(text[i:j])
+        if hl[i]:
+            _, kind, tip = hl[i]
+            parts.append(f'<span style="{base[i]}{_HL_STYLE[kind][0]}border-radius:3px;cursor:help;" '
+                         f'title="{_html.escape(tip, quote=True)}">{chunk}</span>')
         else:
-            parts.append(f'<span style="{st_en}">{_html.escape(m.group(2))}</span>')
-        last = m.end()
-    if last < len(text):
-        parts.append(f'<span style="{st_main}">{_html.escape(text[last:])}</span>')
+            parts.append(f'<span style="{base[i]}">{chunk}</span>')
+        i = j
     body = "".join(parts)
-    return (
+    legend = ""
+    if hl_on:
+        items = [f'<span style="{_HL_STYLE[k][0]}padding:0 6px;border-radius:3px;">{_HL_STYLE[k][1]}: {counts.get(k, 0)}</span>'
+                 for k in ("bad", "typo", "cut", "unknown") if hl_unknown or k != "unknown"]
+        legend = ('<div style="font-size:13px;margin:0 0 6px 0;display:flex;flex-wrap:wrap;gap:6px;color:#334155;">'
+                  '🔍 ' + " ".join(items) + ' <span style="color:#64748b;">(ຊີ້ເມົາສ໌ທີ່ຄຳເພື່ອເບິ່ງຄຳແນະນຳ)</span></div>')
+    return legend + (
         f'<div style="font-family:{fam};font-size:{font_sz}px;line-height:1.75;'
         f'white-space:pre-wrap;word-break:break-word;border:1px solid #93c5fd;'
         f'border-radius:8px;padding:14px;min-height:140px;max-height:420px;overflow-y:auto;background:#fff;">'
@@ -718,13 +839,19 @@ CUSTOM_CSS = """
     margin: 0 auto !important;
 }
 .header-box {
-    text-align: center;
     background: linear-gradient(135deg, #1e3c72 0%, #2a5298 100%);
-    color: white;
-    padding: 24px;
+    padding: 14px 18px;
     border-radius: 12px;
-    margin-bottom: 20px;
+    margin-bottom: 8px;
 }
+/* the Gradio theme colours h1/p dark: force readable white text inside the blue header */
+.header-box, .header-box * { color: #ffffff !important; }
+.header-box h1 { margin: 0; font-size: 22px; line-height: 1.3; }
+.header-box .hdr-langs { font-size: 14px; font-weight: 500; opacity: .85; margin-left: 6px; }
+.header-box .hdr-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; font-size: 12.5px; }
+.header-box .hdr-chips > * { background: rgba(255,255,255,.14); border-radius: 999px; padding: 3px 10px; text-decoration: none; }
+.header-box .hdr-chips a { background: rgba(253,230,138,.25); font-weight: 700; }
+.stat-row textarea, .stat-row input { font-size: 13px !important; }
 .result-box textarea {
     font-size: 19px !important;
     font-family: 'Phetsarath OT', 'Saysettha OT', 'Noto Sans Lao', sans-serif !important;
@@ -747,16 +874,14 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
     gr.HTML(
         f"""
         <div class="header-box">
-            <h1 style="margin:0; font-size:26px;">🇱🇦🇹🇭 MaeBounme Lao + Thai + English OCR Studio</h1>
-            <p style="margin:6px 0 0; font-size:14px; opacity:0.95;">
-                🕊️ ฟรี 100% Open-Source (Apache-2.0 • อุทิศส่วนกุศลแด่ <b>แม่บุญมี</b>) &nbsp;|&nbsp;
-                โมเดล: <b>{MODEL_DIR.parent.name}</b> &nbsp;|&nbsp;
-                <b>⚡ {ACTIVE_DEVICE}</b> &nbsp;|&nbsp;
-                ตัวช่วยเดาคำ: <b>{'LM v6' if LAO_LM else 'Off'}</b>
-            </p>
-            <p style="margin:5px 0 0; font-size:12px; opacity:0.88;">
-                ☕ สนับสนุนค่ากาแฟตามศรัทธา: <b>ໂກ້ (MaeBounme)</b> • FB: <b>Chert Victor Sign</b> • WhatsApp: <a href="https://wa.me/8562059592939" target="_blank" style="color:#fde68a;font-weight:700;">020 5959 2939</a>
-            </p>
+            <h1>MaeBounme OCR Studio <span class="hdr-langs">ລາວ · ไทย · English</span></h1>
+            <div class="hdr-chips">
+                <span>🧠 {MODEL_DIR.parent.name}</span>
+                <span>⚡ {ACTIVE_DEVICE}</span>
+                <span>📖 ตัวช่วยเดาคำ {'LM v6' if LAO_LM else 'ปิด'}</span>
+                <span>🕊️ ฟรี · Open-Source · อุทิศแด่แม่บุญมี</span>
+                <a href="https://wa.me/8562059592939" target="_blank">☕ สนับสนุน / ติดต่อ</a>
+            </div>
         </div>
         """
     )
@@ -774,22 +899,30 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                         value=(SETTINGS.get("default_lang") if SETTINGS.get("default_lang") in LANG_MODES else LANG_AUTO),
                         label="🌐 ภาษาของเอกสาร / ພາສາຂອງເອກະສານ",
                     )
+                    md_input = gr.Checkbox(value=False, label="📑 อ่านเป็นตาราง / หัวข้อ (Markdown)")
+                    llm_input = gr.Radio(
+                        choices=[LLM_OFF, LLM_ON], value=LLM_OFF, interactive=LAO_LM is not None,
+                        label="🤖 ผู้ช่วยตรวจคำ Gemma (AI)",
+                        info="ช่วย = Gemma เลือกคำที่ถูกจากตัวเลือกของ OCR เมื่อมั่นใจ ≥ 90% (ช้าลงเล็กน้อย, ต้องมี GPU ~10 GB, ครั้งแรกโหลด ~10 วิ)",
+                    )
                     with gr.Row():
+                        submit_btn = gr.Button("🚀 สแกน", variant="primary", size="lg", scale=3)
+                        clear_btn = gr.Button("🧹 ล้าง", size="lg", scale=1)
+                    with gr.Accordion("⚙️ ตั้งค่าเพิ่มเติม (ค่าเริ่มต้นเหมาะกับงานส่วนใหญ่)", open=False):
                         lm_input = gr.Checkbox(value=LAO_LM is not None, interactive=LAO_LM is not None,
-                                               label="🧠 ตัวช่วยเดาคำ (LM v6)")
-                        rectify_input = gr.Checkbox(value=True, label="📐 ปรับรูป & จัดแถวตรง")
-                        clean_stamps_input = gr.Checkbox(value=True, label="🧹 กรองตราประทับ/ลายน้ำ/ไอคอน")
-                    with gr.Row():
-                        read_wm_input = gr.Checkbox(value=False, label="🔍 อ่านลายน้ำ 45° / ตราประทับ")
-                        md_input = gr.Checkbox(value=False, label="📑 Markdown / ตาราง")
-                        keep_input = gr.Checkbox(value=False, label="💾 เก็บไว้สอนโมเดล")
-                    with gr.Row():
-                        submit_btn = gr.Button("🚀 เริ่มสแกน OCR (กดเมื่อพร้อม)", variant="primary", size="lg")
-                        clear_btn = gr.Button("🧹 ล้าง", size="lg")
+                                               label="🧠 ตัวช่วยเดาคำลาว (แก้วรรณยุกต์/ตัวคล้ายกัน)")
+                        rectify_input = gr.Checkbox(value=True, label="📐 แก้ภาพเอียง / บิด / โค้ง อัตโนมัติ")
+                        clean_stamps_input = gr.Checkbox(value=True, label="🧹 กรองตราประทับแดง/น้ำเงิน ออกก่อนอ่าน")
+                        read_wm_input = gr.Checkbox(value=False, label="🔍 อ่านลายน้ำ / ตราประทับแยกต่างหาก")
+                        keep_input = gr.Checkbox(value=False, label="💾 เก็บบรรทัดไว้สอนโมเดลรอบถัดไป")
                     with gr.Accordion("🖼️ ภาพหลังปรับตรง (Rectified Preview)", open=False):
                         rectified_preview = gr.Image(label="ภาพหลังแก้เอียง/แก้ภาพบิดก่อนส่งอ่าน", type="numpy", interactive=False)
 
                 with gr.Column(scale=1):
+                    with gr.Row(elem_classes=["stat-row"]):
+                        speed_badge = gr.Textbox(label="⚡ เวลา", value="-", interactive=False, min_width=90)
+                        count_badge = gr.Textbox(label="📊 สรุป", value="-", interactive=False, min_width=120)
+                        res_badge = gr.Textbox(label="📐 ภาพ", value="-", interactive=False, min_width=90)
                     with gr.Tabs():
                         with gr.Tab("📝 ข้อความ (Text)"):
                             text_output = gr.Textbox(
@@ -797,7 +930,7 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                                 elem_classes=["result-box"],
                                 lines=14,
                                 buttons=["copy"],
-                                placeholder="อัปโหลดหรือวางภาพทางซ้าย เลือกภาษา แล้วกดปุ่ม '🚀 เริ่มสแกน OCR'...",
+                                placeholder="1) วางภาพ (Ctrl+V) หรืออัปโหลด  2) เลือกภาษา  3) กด 🚀 สแกน",
                             )
                         with gr.Tab("📑 Markdown & ตาราง"):
                             md_preview = gr.Markdown(value="_กดสแกนเพื่อดูตารางและหัวข้อแบบ Markdown_")
@@ -810,16 +943,12 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                             bill_check_html = gr.HTML(value=check_bill("").to_html())
 
                     with gr.Row():
-                        export_txt_btn = gr.Button("📄 ดาวน์โหลด .txt", size="sm")
-                        export_md_btn = gr.Button("📑 ดาวน์โหลด .md", size="sm")
-                        export_word_btn = gr.Button("📘 ดาวน์โหลด Word (.doc)", variant="secondary", size="sm")
-                    export_file_out = gr.File(label="📥 ไฟล์พร้อมดาวน์โหลด", visible=True)
-                    with gr.Row():
-                        speed_badge = gr.Textbox(label="⚡ ความเร็ว", value="-", interactive=False)
-                        count_badge = gr.Textbox(label="📊 สรุป", value="-", interactive=False)
-                        res_badge = gr.Textbox(label="📐 ขนาดภาพ", value="-", interactive=False)
+                        export_txt_btn = gr.Button("📄 .txt", size="sm")
+                        export_md_btn = gr.Button("📑 .md", size="sm")
+                        export_word_btn = gr.Button("📘 Word", variant="secondary", size="sm")
+                    export_file_out = gr.File(label="📥 ไฟล์ที่ส่งออก", visible=True, height=72)
 
-                    with gr.Accordion("🎨 ตรวจทานสี & เลือกฟอนต์มาตรฐาน (แยกสีตัวเลข / อังกฤษ • หนา / เอียง)", open=False):
+                    with gr.Accordion("🔍 ตรวจทาน: ไฮไลต์คำที่ควรแก้ / ฟอนต์ / สีตัวเลข-อังกฤษ", open=True):
                         with gr.Row():
                             font_picker = gr.Dropdown(
                                 choices=list(_WEB_FONTS.keys()),
@@ -834,6 +963,9 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                             num_italic = gr.Checkbox(value=False, label="ตัวเลข เอียง")
                             en_bold = gr.Checkbox(value=False, label="อังกฤษ (น้ำเงิน) หนา")
                             en_italic = gr.Checkbox(value=True, label="อังกฤษ เอียง")
+                        with gr.Row():
+                            hl_check = gr.Checkbox(value=True, label="🔍 ไฮไลต์คำที่ควรตรวจ (สระ/วรรณยุกต์ผิดที่, คำสะกดผิดบ่อย, คำถูกตัด)")
+                            hl_unknown = gr.Checkbox(value=True, label="ไฮไลต์คำที่ไม่มีในพจนานุกรม (อาจเป็นชื่อ)")
                         proofread_html = gr.HTML(value=render_proofread_html("", "Phetsarath OT (ลาวมาตรฐาน)", 19, False, False, True, False, False, True))
 
             if sample_images:
@@ -862,7 +994,7 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                     batch_text = gr.Textbox(label="ข้อความทุกหน้า", lines=16, buttons=["copy"], elem_classes=["result-box"])
                     batch_info = gr.Textbox(label="สรุป", value="-", interactive=False)
                     batch_download = gr.File(label="ดาวน์โหลดผลเป็นไฟล์ .txt")
-            batch_btn.click(fn=run_batch, inputs=[batch_files, lang_input, lm_input, keep_input, batch_page_range, rectify_input],
+            batch_btn.click(fn=run_batch, inputs=[batch_files, lang_input, lm_input, keep_input, batch_page_range, rectify_input, llm_input],
                             outputs=[batch_text, batch_download, batch_info])
 
         with gr.Tab("✍️ สอนโมเดล & กระดานลายมือ"):
@@ -895,7 +1027,7 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
     # Manual Scan ONLY when user clicks '🚀 เริ่มสแกน OCR' — ONE pass fills Text + Markdown Table + Bill Calc!
     submit_btn.click(
         fn=run_ocr,
-        inputs=[image_input, lang_input, lm_input, keep_input, md_input, rectify_input, clean_stamps_input, read_wm_input],
+        inputs=[image_input, lang_input, lm_input, keep_input, md_input, rectify_input, clean_stamps_input, read_wm_input, llm_input],
         outputs=[text_output, md_raw_output, bill_check_html, speed_badge, count_badge, res_badge, rectified_preview],
     )
     md_raw_output.change(fn=lambda m: m or "_ไม่มีข้อมูล Markdown_", inputs=[md_raw_output], outputs=[md_preview])
@@ -912,7 +1044,8 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
         outputs=[image_input, text_output, md_raw_output, md_preview, bill_check_html, speed_badge, count_badge, res_badge, export_file_out, rectified_preview],
     )
 
-    _proof_inputs = [text_output, font_picker, font_size_slider, main_bold, main_italic, num_bold, num_italic, en_bold, en_italic]
+    _proof_inputs = [text_output, font_picker, font_size_slider, main_bold, main_italic, num_bold, num_italic, en_bold, en_italic,
+                     hl_check, hl_unknown]
     for _ctrl in _proof_inputs:
         _ctrl.change(fn=render_proofread_html, inputs=_proof_inputs, outputs=[proofread_html])
     text_output.change(fn=lambda txt: check_bill(txt or "").to_html(), inputs=[text_output], outputs=[bill_check_html])

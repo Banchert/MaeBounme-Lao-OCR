@@ -11,6 +11,8 @@ Provides:
 """
 from __future__ import annotations
 
+import re
+
 import cv2
 import numpy as np
 
@@ -46,13 +48,25 @@ def remove_stamps_and_watermarks(
     wm_mask = np.zeros((H, W), dtype=np.uint8)
 
     if remove_red_blue_stamps:
-        # Red stamp pixels: R clearly higher than G & B, and not dark black ink
-        red_mask = ((r - np.maximum(g, b)) > 40) & (gray > 80)
-        # Blue stamp pixels: B clearly higher than R & G, and not dark black ink
-        blue_mask = ((b - np.maximum(r, g)) > 48) & (gray > 80)
+        # White-balance against the PAPER colour first.  On yellowed / tan / pink paper the paper
+        # itself has R >> B, and the old absolute rule took the whole page + the soft edges of every
+        # letter for a "red stamp": strokes were eroded, tone marks broke off into specks and the
+        # detector returned 100+ fragments instead of the lines (junk like "ນ ນ ມມ", "R", "0").
+        bright = gray >= np.percentile(gray, 80)
+        paper_rgb = np.median(out[bright], axis=0).astype(np.float32) if bright.any() else np.full(3, 255.0, np.float32)
+        gain = np.clip(245.0 / np.maximum(paper_rgb, 1.0), 0.5, 3.0)
+        rb = np.clip(r * gain[0], 0, 255)
+        gb = np.clip(g * gain[1], 0, 255)
+        bb = np.clip(b * gain[2], 0, 255)
+        grayb = 0.299 * rb + 0.587 * gb + 0.114 * bb
+        # Red stamp pixels: R clearly higher than G & B (relative to the paper), not dark black ink
+        red_mask = ((rb - np.maximum(gb, bb)) > 40) & (grayb > 80)
+        # Blue stamp pixels: B clearly higher than R & G (relative to the paper), not dark black ink
+        blue_mask = ((bb - np.maximum(rb, gb)) > 48) & (grayb > 80)
         stamp_mask = red_mask | blue_mask
-        if stamp_mask.any():
-            out[stamp_mask] = (paper, paper, paper)
+        # A "stamp" covering a fifth of the page is a coloured background / photo, not a stamp.
+        if stamp_mask.any() and stamp_mask.mean() < 0.20:
+            out[stamp_mask] = paper_rgb.astype(np.uint8)
             wm_mask[stamp_mask] = 255
 
     if remove_faint_watermark:
@@ -78,6 +92,39 @@ def remove_stamps_and_watermarks(
 
     has_wm = (wm_mask > 0).sum() > 400
     return out, (255 - wm_mask if has_wm else None)
+
+
+def looks_like_paired_rows(rects, left_ids, right_ids, lh: float, gap: float) -> bool:
+    """True when the two sides of a gutter are the two HALVES of the same rows (Lao klon poems,
+    song lyrics, two-part verse lines, label : value lists), not two pages / two text columns.
+
+    Then the page must be read row by row (left half, right half, next row ...), not
+    "whole left side, then whole right side".  Signs of paired rows:
+      * most lines on each side have a partner on the other side at the same height
+      * the lines are short (a few words) or ragged, unlike justified column / page text
+      * the gap is not as wide as the fold between two pages of a book spread
+    """
+    if gap > 8.0 * lh or min(len(left_ids), len(right_ids)) < 3:
+        return False
+
+    def partner_rate(src, dst):
+        hit = 0
+        for i in src:
+            y1, y2 = rects[i][1], rects[i][3]
+            for j in dst:
+                ov = min(y2, rects[j][3]) - max(y1, rects[j][1])
+                if ov > 0.5 * min(y2 - y1, rects[j][3] - rects[j][1]):
+                    hit += 1
+                    break
+        return hit / len(src)
+
+    if min(partner_rate(left_ids, right_ids), partner_rate(right_ids, left_ids)) < 0.6:
+        return False
+    widths = np.array([rects[i][2] - rects[i][0] for i in list(left_ids) + list(right_ids)], dtype=np.float32)
+    lw = np.array([rects[i][2] - rects[i][0] for i in left_ids], dtype=np.float32)
+    short = float(np.median(widths)) < 14.0 * lh
+    ragged = float(lw.std() / max(1.0, lw.mean())) > 0.25
+    return short or ragged
 
 
 def _xy_cut_indices(rects: list[tuple[float, float, float, float]], indices: list[int],
@@ -150,10 +197,101 @@ def _xy_cut_indices(rects: list[tuple[float, float, float, float]], indices: lis
         if best_mid_x is not None and best_g >= max(1.6 * lh, 0.025 * bw):
             left_ids = [i for i in indices if 0.5 * (rects[i][0] + rects[i][2]) < best_mid_x]
             right_ids = [i for i in indices if 0.5 * (rects[i][0] + rects[i][2]) >= best_mid_x]
-            if len(left_ids) >= 3 and len(right_ids) >= 3:
+            if len(left_ids) >= 3 and len(right_ids) >= 3 and not looks_like_paired_rows(rects, left_ids, right_ids, lh, best_g):
                 return _xy_cut_indices(rects, left_ids, lh, depth + 1) + _xy_cut_indices(rects, right_ids, lh, depth + 1)
 
     return [indices]
+
+
+def merge_orphan_marks(boxes: list[np.ndarray]) -> list[np.ndarray]:
+    """Lao/Thai safety net: a box much shorter than a text line that sits just ABOVE a line (top
+    vowels / tone marks ີ ້ ່ ໍ ັ split off by the detector) or just BELOW it (ຸ ູ ຼ) is merged into
+    that line instead of being read as its own "row" of junk ("ນ ນ ມມ", "R", "0").
+
+    Quads are [top-left, top-right, bottom-right, bottom-left]; the line's top (or bottom) edge is
+    moved to cover the marks, so the line crop gets its marks back.  Unmatched small boxes are kept.
+    """
+    if len(boxes) < 3:
+        return boxes
+    rect = [(float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 0].max()), float(b[:, 1].max())) for b in boxes]
+    hs = np.array([r[3] - r[1] for r in rect])
+    # "line height" = 75th percentile: where many marks were split off, the median is a MARK height
+    med = float(np.percentile(hs, 75))
+    small = [i for i in range(len(boxes)) if hs[i] < 0.62 * med]
+    # Only a safety net: when small pieces are the MAJORITY the detection itself is fragmented
+    # -> merging would glue rows together.
+    if not small or len(small) >= 0.5 * len(boxes):
+        return boxes
+    lines = [i for i in range(len(boxes)) if hs[i] >= 0.62 * med]
+    out = {i: boxes[i].astype(np.float32).copy() for i in lines}
+    kept_small = []
+    for m in small:
+        mx1, my1, mx2, my2 = rect[m]
+        mw = max(1.0, mx2 - mx1)
+        best, best_score, best_side = None, None, None
+        for L in lines:
+            lx1, ly1, lx2, ly2 = rect[L]
+            if min(mx2, lx2) - max(mx1, lx1) < 0.5 * mw:
+                continue
+            lh = ly2 - ly1
+            if my2 <= ly1 + 0.35 * lh:
+                gap, side = ly1 - my2, 'top'
+            elif my1 >= ly2 - 0.35 * lh:
+                gap, side = my1 - ly2, 'bot'
+            else:
+                gap, side = 0.0, 'in'
+            if gap > 0.6 * med or (ly2 - my1 if side == 'top' else my2 - ly1) > 1.6 * lh:
+                continue   # too far away, or the line would grow by more than 60 % of its height
+            score = max(0.0, gap) + (0.15 * med if side == 'bot' else 0.0)   # top marks are far more common
+            if best_score is None or score < best_score:
+                best, best_score, best_side = L, score, side
+        if best is None:
+            kept_small.append(boxes[m])
+            continue
+        q = out[best]
+        if best_side == 'top':
+            q[0, 1] = min(q[0, 1], my1); q[1, 1] = min(q[1, 1], my1)
+        elif best_side == 'bot':
+            q[2, 1] = max(q[2, 1], my2); q[3, 1] = max(q[3, 1], my2)
+        q[0, 0] = q[3, 0] = min(q[0, 0], q[3, 0], mx1)
+        q[1, 0] = q[2, 0] = max(q[1, 0], q[2, 0], mx2)
+    return [out[i] for i in lines] + kept_small
+
+
+def drop_faint_boxes(gray: np.ndarray, boxes: list[np.ndarray], rel: float = 0.33) -> list[np.ndarray]:
+    """Drop text boxes whose ink is far fainter than the page's real text: show-through from the
+    back of a thin page (mirrored grey text), faint scan ghosts, light background watermarks.
+    They are otherwise read as junk ("SHA - 1", "00e - ae") and break the row order.
+
+    Contrast of a box = paper level (90th percentile) - ink level (3rd percentile).  A box is
+    dropped when its contrast is below `rel` x the contrast of the page's typical strong text
+    (75th percentile over all boxes); real text: 150-220, show-through: ~20 on a scanned book page.
+    A uniformly faint page (all boxes low) keeps everything, because the threshold is relative.
+    """
+    if len(boxes) < 3:
+        return boxes
+    # boxes far shorter than a text line are dotted leaders / underlines / specks, not text
+    hs = [float(b[:, 1].max() - b[:, 1].min()) for b in boxes]
+    med_h = float(np.median(hs))
+    tall = [b for b, h in zip(boxes, hs) if h >= 0.45 * med_h]
+    if 2 <= len(tall) < len(boxes):
+        boxes = tall
+    H, W = gray.shape[:2]
+    con = []
+    for b in boxes:
+        x1, y1 = max(0, int(b[:, 0].min())), max(0, int(b[:, 1].min()))
+        x2, y2 = min(W, int(np.ceil(b[:, 0].max())) + 1), min(H, int(np.ceil(b[:, 1].max())) + 1)
+        p = gray[y1:y2, x1:x2]
+        if p.size < 16:
+            con.append(255.0)
+            continue
+        c = float(np.percentile(p, 90) - np.percentile(p, 3))
+        con.append(c if np.median(p) >= 110 else 255.0)   # light text on dark: not handled here
+    ref = float(np.percentile(con, 75))
+    if ref < 60:
+        return boxes
+    keep = [b for b, c in zip(boxes, con) if c >= rel * ref]
+    return keep if keep else boxes
 
 
 def filter_non_text_boxes(boxes: list[np.ndarray]) -> list[np.ndarray]:
@@ -222,19 +360,45 @@ def group_rows_multipage(boxes: list[np.ndarray]) -> list[list[int]]:
     return out
 
 
+_LEADER_END = re.compile(r'\s*[.…·_]{2,}[.…·_\s]*$')
+_LEADER_MID = re.compile(r'\s*(?:[.·_]{3,}|…{2,}|[.…]{3,})[.…·_\s]*(?=[0-9໐-໙๐-๙])')
+LEADER = ' .......... '
+
+
+def join_row_cells(texts: list[str], gaps: list[float] | None = None, lh: float = 20.0) -> str:
+    """Join the cells of one visual row.  A dotted leader (table of contents: "title ....... 278")
+    is normalised to one uniform leader instead of a random number of dots / a lone "...";
+    other cells are separated by 3 spaces (6 for a wide gap: two columns / label and value)."""
+    out = ''
+    for k, t in enumerate(texts):
+        t = _LEADER_MID.sub(LEADER, t)
+        if k == 0:
+            out = t
+            continue
+        wide = gaps is not None and k - 1 < len(gaps) and gaps[k - 1] > 2.5 * lh
+        num_next = t[:1] in '0123456789໐໑໒໓໔໕໖໗໘໙๐๑๒๓๔๕๖๗๘๙'
+        # leader: dots before a page number, or a single dot + a wide gap (faint dots not detected)
+        if num_next and (_LEADER_END.search(out) or (wide and out.rstrip()[-1:] in '.…')):
+            out = re.sub(r'[\s.…·_]+$', '', out) + LEADER + t
+        else:
+            out += ('      ' if wide else '   ') + t
+    return out
+
+
 def format_blocks_text(
     rows_cells: list[list[tuple[str, np.ndarray]]],
     row_blocks: list[int] | None = None,
     line_height: float = 20.0,
 ) -> str:
-    """Format recognized rows with automatic multi-page block separation & paragraph indentation."""
+    """Format recognized rows: page/column blocks separated, indentation kept from the page
+    (2 spaces per ~line-height of indent, for EVERY row), blank line only where the page has a
+    real vertical gap (new paragraph / section), dotted leaders normalised."""
     if not rows_cells:
         return ""
     lh = max(10.0, float(line_height or 20.0))
     if not row_blocks or len(row_blocks) != len(rows_cells):
         row_blocks = [0] * len(rows_cells)
 
-    # Group rows by block index
     blocks: dict[int, list[list[tuple[str, np.ndarray]]]] = {}
     for rc, bi in zip(rows_cells, row_blocks):
         blocks.setdefault(bi, []).append(rc)
@@ -243,22 +407,22 @@ def format_blocks_text(
     for bi in sorted(blocks.keys()):
         b_rows = blocks[bi]
         lefts = sorted(float(r[0][1][:, 0].min()) for r in b_rows)
-        body_left = lefts[int(len(lefts) * 0.25)] if lefts else 0.0
+        body_left = lefts[int(len(lefts) * 0.1)] if lefts else 0.0
         out: list[str] = []
         prev_y2: float | None = None
         for r in b_rows:
             y1 = min(float(b[:, 1].min()) for _, b in r)
             y2 = max(float(b[:, 1].max()) for _, b in r)
             x1 = float(r[0][1][:, 0].min())
-            txt = "   ".join(t for t, _ in r)
-            is_indented = (x1 - body_left > lh * 1.15) and (len(r) == 1)
-            big_gap = prev_y2 is not None and (y1 - prev_y2 > lh * 1.15)
-            if (big_gap or is_indented) and out and out[-1] != "":
+            gaps = [float(r[k + 1][1][:, 0].min() - r[k][1][:, 0].max()) for k in range(len(r) - 1)]
+            txt = join_row_cells([t for t, _ in r], gaps, lh)
+            indent = int(min(12, max(0, round((x1 - body_left) / lh)) * 2))
+            if prev_y2 is not None and (y1 - prev_y2 > lh * 1.15) and out and out[-1] != "":
                 out.append("")
-            out.append(("    " if is_indented else "") + txt)
+            out.append(" " * indent + txt)
             prev_y2 = y2
-        txt_blk = "\n".join(out).strip()
-        if txt_blk:
+        txt_blk = "\n".join(out).strip("\n")
+        if txt_blk.strip():
             rendered_blocks.append(txt_blk)
 
     return "\n\n".join(rendered_blocks)

@@ -649,3 +649,27 @@ textarea:focus { outline: 2px solid #93c5fd; border-color: #2563eb; }
 }
 .pro-msg { font-size: 12px; min-height: 16px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* ---- UI refresh (Nov 2026): rarely used font/style tools folded away, labelled layout buttons ---- */
+.style-details { margin: 6px 0; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+.style-details > summary { cursor: pointer; padding: 6px 10px; font-size: 12px; font-weight: 700; color: #334155; list-style: none; }
+.style-details > summary::-webkit-details-marker { display: none; }
+.style-details > summary::before { content: "▸ "; }
+.style-details[open] > summary::before { content: "▾ "; }
+.style-details > .style-toolbar { margin: 0; border: 0; border-top: 1px solid #e2e8f0; border-radius: 0 0 8px 8px; }
+#layoutPills .seg-btn { white-space: nowrap; font-size: 11px; }
+.pill-strip { flex-wrap: wrap; row-gap: 6px; }
+.output-header { flex-wrap: wrap; row-gap: 6px; }
+.output-header .font-controls { margin-left: auto; }
+
+/* words to check (lao_syllable.js) */
+.hl-legend { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; margin: 0 0 8px; color: #334155;
+  font-family: "Phetsarath OT", "Leelawadee UI", sans-serif; font-weight: 400; font-style: normal; }
+.hl-chip { border: 1px solid; border-radius: 10px; padding: 0 7px; }
+.hl-menu { position: fixed; z-index: 9999; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, .18); padding: 6px; display: flex; flex-wrap: wrap; gap: 4px; max-width: 216px; }
+.hl-menu-head { width: 100%; font-size: 11px; color: #475569; margin-bottom: 2px; }
+.hl-sug { border: 1px solid #16a34a; background: #f0fdf4; color: #14532d; border-radius: 6px; padding: 3px 8px;
+  font-size: 15px; cursor: pointer; }
+.hl-sug:hover { background: #dcfce7; }
+.hl-edit { border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 6px; padding: 3px 8px; font-size: 12px; cursor: pointer; }

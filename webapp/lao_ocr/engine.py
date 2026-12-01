@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .layout import is_junk_line, is_single_line, segment_page, to_tensor
+from .layout import best_width_probs, is_junk_line, is_single_line, segment_page, to_tensor
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 
@@ -141,6 +141,7 @@ class LaoOCR:
                        'th': self._lao | self._latin, 'en': self._lao | self._thai}
 
         self.lm, self.lm_file = None, None
+        self.syllable_check = False  # opt-in: Lao syllable-structure check in decoding + repair (lao_ocr/lao_syllable.py)
         try:
             from .lm_decode import CharLM, beam_decode
             f = Path(lm_file) if lm_file else _find_lm(self.root)
@@ -165,14 +166,17 @@ class LaoOCR:
 
     # ------------------------------------------------------------------ one line
     def _logits(self, gray: np.ndarray) -> np.ndarray:
-        y = self.session.run(None, {self.input_name: to_tensor(gray)})[0][0]
+        return self._probs_of(to_tensor(gray))
+
+    def _probs_of(self, x: np.ndarray) -> np.ndarray:
+        y = self.session.run(None, {self.input_name: x})[0][0]
         if not (y.min() >= 0 and abs(float(y.sum(-1).mean()) - 1) < 0.01):
             e = np.exp(y - y.max(-1, keepdims=True))
             y = e / e.sum(-1, keepdims=True)
         return y
 
     def read_line(self, gray: np.ndarray, lang: str = 'auto', use_lm: bool = True) -> str:
-        p = self._logits(gray)
+        p = best_width_probs(self._probs_of, gray)
         block = self._block.get(lang)
         if block is not None:
             p = p.copy()
@@ -183,12 +187,24 @@ class LaoOCR:
         if use_lm and self.lm is not None and n_lao and n_lao >= n_thai:
             q = p.copy()
             q[:, self._thai] = 0.0
-            return self._beam(q, self.codec.chars, self.lm, normalize=lambda t: t.replace('ໍາ', 'ຳ').strip())
+            text = self._beam(q, self.codec.chars, self.lm, normalize=lambda t: t.replace('ໍາ', 'ຳ').strip(),
+                              syllables=self.syllable_check)
+            return self._fix_syllables(text)
         if block is None and n_lao and n_thai:   # mixed Lao/Thai: re-read in the majority script
             q = p.copy()
             q[:, self._thai if n_lao >= n_thai else self._lao] = 0.0
             text = self.codec.decode(q.argmax(-1).tolist())
-        return text.replace('ໍາ', 'ຳ').strip()
+        return self._fix_syllables(text.replace('ໍາ', 'ຳ').strip())
+
+    def _fix_syllables(self, text: str) -> str:
+        """Last resort for marks the decoder still put in impossible places (lao_syllable.repair_line)."""
+        if not self.syllable_check or not text:
+            return text
+        try:
+            from .lao_syllable import line_bad_spans, repair_line
+            return repair_line(text, lm=self.lm) if line_bad_spans(text) else text
+        except Exception:   # noqa: BLE001
+            return text
 
     # ------------------------------------------------------------------ page
     @staticmethod

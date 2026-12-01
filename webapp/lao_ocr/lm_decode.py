@@ -115,9 +115,32 @@ def _default_beam_params() -> tuple[float, float]:
 _DEF_ALPHA, _DEF_BETA = _default_beam_params()
 
 
+_SYL_OK = {}
+
+
+def _syllable_prefix_ok(prefix: str) -> bool:
+    """False when the last Lao run of the prefix can no longer become a valid Lao syllable sequence
+    (tone before upper vowel, mark after າ / final / space, ...). See lao_ocr/lao_syllable.py."""
+    i = len(prefix)
+    while i and ('ກ' <= prefix[i - 1] <= 'ໍ') and prefix[i - 1] not in 'ຯໆ':   # letters + marks, not digits / ໆ / ຯ
+        i -= 1
+    run = prefix[i:]
+    if not run:
+        return True
+    r = _SYL_OK.get(run)
+    if r is None:
+        from .lao_syllable import prefix_ok
+        r = _SYL_OK[run] = prefix_ok(run)
+        if len(_SYL_OK) > 200000:
+            _SYL_OK.clear()
+    return r
+
+
 def beam_decode(probs: np.ndarray, chars: list[str], lm: CharLM | None, alpha=None, beta=None, beam=10,
-                prune=0.02, blank_skip=0.98, normalize=None):
-    """CTC prefix beam search. probs: [T, C] softmax (index 0 = blank). Returns text."""
+                prune=0.02, blank_skip=0.98, normalize=None, syllables=False, nbest=0):
+    """CTC prefix beam search. probs: [T, C] softmax (index 0 = blank). Returns text.
+    syllables=True: paths whose Lao run is structurally impossible (lao_syllable.prefix_ok) are dropped
+    while another path survives, so the decoder re-reads the image with the mark in a possible place."""
     if alpha is None:
         alpha = _DEF_ALPHA
     if beta is None:
@@ -162,9 +185,17 @@ def beam_decode(probs: np.ndarray, chars: list[str], lm: CharLM | None, alpha=No
                     s[1] = lse(s[1], pnb + lp)
                 else:
                     e[1] = lse(e[1], tot + lp)
-        ranked = sorted(nxt.items(), key=lambda kv: lse(*kv[1]) + lm_score[kv[0]], reverse=True)[:beam]
+        items = nxt.items()
+        if syllables:
+            ok = [kv for kv in items if _syllable_prefix_ok(kv[0])]
+            if ok:
+                items = ok
+        ranked = sorted(items, key=lambda kv: lse(*kv[1]) + lm_score[kv[0]], reverse=True)[:beam]
         beams = {p: tuple(v) for p, v in ranked}
-    best = max(beams.items(), key=lambda kv: lse(*kv[1]) + lm_score[kv[0]])[0]
+    ranked = sorted(beams.items(), key=lambda kv: lse(*kv[1]) + lm_score[kv[0]], reverse=True)
+    if nbest:   # [(text, score)] best first - the LLM corrector's candidate source (lao_ocr/llm_stage2.py)
+        return [(normalize(p) if normalize else p, lse(*v) + lm_score[p]) for p, v in ranked[:nbest]]
+    best = ranked[0][0]
     return normalize(best) if normalize else best
 
 

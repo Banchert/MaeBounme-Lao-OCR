@@ -133,7 +133,7 @@ function beamDecodeCTC(probs, T, C, chars, lm, blockFn = null, alpha = 0.36, bet
 /**
  * MaeBounme Lao-OCR Dual-Model Offline Engine (ONNX Runtime Web / WASM)
  * - Shared Detector: PP-OCRv6 DB Text-Line Detector (models/det.onnx — OpenThai 2.2)
- * - Lao Model:       MaeBounme Round 18 PP-OCRv6 Small SVTR (models/rec.onnx, 595 classes) + 5-gram CharLM Beam Search
+ * - Lao Model:       MaeBounme Round 20 PP-OCRv6 Small SVTR (models/rec.onnx, 595 classes) + 5-gram CharLM Beam Search
  * - Thai Model:      Thai Round 3 PP-OCRv6 Small SVTR (models/thai_rec.onnx, 99.5% Thai)
  */
 class OfflineLaoOCR {
@@ -228,20 +228,31 @@ class OfflineLaoOCR {
     }
     if (paper < 155) return srcCanvas; // dark-mode screen: leave untouched
 
-    let changed = false;
-    // Remove ONLY high-saturation red & blue rubber stamps (never touch grayscale/faded black text or Lao tone marks!)
-    for (let i = 0; i < d.length; i += 4) {
-      const r = d[i], g = d[i + 1], b = d[i + 2];
-      const y = 0.299 * r + 0.587 * g + 0.114 * b;
-      const isRed = (r - Math.max(g, b)) > 40 && y > 80;
-      const isBlue = (b - Math.max(r, g)) > 48 && y > 80;
-      if (isRed || isBlue) {
-        d[i] = d[i + 1] = d[i + 2] = paper;
-        changed = true;
-      }
+    // White-balance against the PAPER colour first. On yellowed / tan / pink paper the paper itself
+    // has R >> B and the old absolute rule took the whole page + the soft edges of every letter for a
+    // "red stamp": strokes were eroded, tone marks broke into specks and were read as junk rows
+    // ("ນ ນ ມມ", "R", "0"). Same rule as lao_ocr/doc_filters.py remove_stamps_and_watermarks().
+    let pr = 0, pg = 0, pb = 0, pn = 0;
+    let lumCut = 0, acc80 = 0;
+    for (let v = 0; v < 256; v++) { acc80 += hist[v]; if (acc80 >= n * 0.80) { lumCut = v; break; } }
+    for (let i = 0; i < d.length; i += 16) {
+      const y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (y >= lumCut) { pr += d[i]; pg += d[i + 1]; pb += d[i + 2]; pn++; }
     }
-
-    if (!changed) return srcCanvas;
+    const paperRGB = pn ? [pr / pn, pg / pn, pb / pn] : [255, 255, 255];
+    const gain = paperRGB.map((c) => Math.min(3, Math.max(0.5, 245 / Math.max(1, c))));
+    const mask = new Uint8Array(n);
+    let nMask = 0;
+    for (let i = 0, k = 0; i < d.length; i += 4, k++) {
+      const r = Math.min(255, d[i] * gain[0]), g = Math.min(255, d[i + 1] * gain[1]), b = Math.min(255, d[i + 2] * gain[2]);
+      const y = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (((r - Math.max(g, b)) > 40 && y > 80) || ((b - Math.max(r, g)) > 48 && y > 80)) { mask[k] = 1; nMask++; }
+    }
+    // A "stamp" covering a fifth of the page is a coloured background / photo, not a stamp.
+    if (!nMask || nMask >= 0.20 * n) return srcCanvas;
+    for (let i = 0, k = 0; i < d.length; i += 4, k++) {
+      if (mask[k]) { d[i] = paperRGB[0]; d[i + 1] = paperRGB[1]; d[i + 2] = paperRGB[2]; }
+    }
     ctx.putImageData(imgData, 0, 0);
     return out;
   }
@@ -250,6 +261,114 @@ class OfflineLaoOCR {
    * Recursive XY-Cut to split 2-page book spreads (left page -> right page) and
    * 4-page 2x2 grids into reading-order blocks so columns NEVER merge left-to-right!
    */
+  /**
+   * Lao/Thai safety net: a box much shorter than a text line sitting just ABOVE a line (top vowels /
+   * tone marks split off by the detector) or just BELOW it (ຸ ູ ຼ) is merged into that line instead of
+   * being read as its own junk row. Skipped when small pieces are the majority (fragmented detection)
+   * and never grows a line by more than 60 %. Same rule as lao_ocr/doc_filters.py merge_orphan_marks().
+   */
+  mergeOrphanMarks(boxes) {
+    if (boxes.length < 3) return boxes;
+    const hs = boxes.map((b) => b[3] - b[1]);
+    // "line height" = 75th percentile, not the median: on pages where many marks were split off the
+    // median is the height of a MARK, and real mark boxes then never count as small
+    const med = [...hs].sort((a, b) => a - b)[Math.floor(hs.length * 0.75)];
+    const SMALL = 0.62;
+    const small = boxes.filter((_, i) => hs[i] < SMALL * med);
+    if (!small.length || small.length >= 0.5 * boxes.length) return boxes;
+    const lines = boxes.filter((_, i) => hs[i] >= SMALL * med);
+    const keptSmall = [];
+    for (const m of small) {
+      const mw = Math.max(1, m[2] - m[0]);
+      let best = null, bestScore = Infinity, bestSide = null;
+      for (const L of lines) {
+        if (Math.min(m[2], L[2]) - Math.max(m[0], L[0]) < 0.5 * mw) continue;
+        const lh = L[3] - L[1];
+        let gap, side;
+        if (m[3] <= L[1] + 0.35 * lh) { gap = L[1] - m[3]; side = "top"; }
+        else if (m[1] >= L[3] - 0.35 * lh) { gap = m[1] - L[3]; side = "bot"; }
+        else { gap = 0; side = "in"; }
+        const grown = side === "top" ? L[3] - m[1] : m[3] - L[1];
+        if (gap > 0.6 * med || grown > 1.6 * lh) continue;
+        const score = Math.max(0, gap) + (side === "bot" ? 0.15 * med : 0);
+        if (score < bestScore) { best = L; bestScore = score; bestSide = side; }
+      }
+      if (!best) { keptSmall.push(m); continue; }
+      if (bestSide === "top") { best[1] = Math.min(best[1], m[1]); if (best._coreY1 !== undefined) best._coreY1 = Math.min(best._coreY1, m[1]); }
+      else if (bestSide === "bot") { best[3] = Math.max(best[3], m[3]); if (best._coreY2 !== undefined) best._coreY2 = Math.max(best._coreY2, m[3]); }
+      best[0] = Math.min(best[0], m[0]);
+      best[2] = Math.max(best[2], m[2]);
+      if (best._coreH !== undefined && best._coreY1 !== undefined && best._coreY2 !== undefined) best._coreH = best._coreY2 - best._coreY1;
+    }
+    return [...lines, ...keptSmall];
+  }
+
+  /**
+   * Drop boxes whose ink is far fainter than the page's real text: show-through from the back of
+   * a thin page (mirrored grey text), scan ghosts, light watermarks. They were read as junk
+   * ("SHA - ໑", "00e - ae") and scrambled the row order. Same rule as lao_ocr/doc_filters.py
+   * drop_faint_boxes(): contrast = 90th - 3rd percentile grey inside the box; drop when below
+   * 0.33 x the 75th-percentile contrast of all boxes (real text ~150-220, show-through ~20).
+   */
+  dropFaintBoxes(canvas, boxes) {
+    if (boxes.length < 3) return boxes;
+    // Boxes far shorter than a text line are dotted leaders / underlines / specks, not text: they were
+    // read as junk ("ພະ ພະ ພະ") between a title and its page number.
+    const hs = boxes.map((b) => b[3] - b[1]).sort((x, y) => x - y);
+    const medH = hs[Math.floor(hs.length / 2)];
+    const tall = boxes.filter((b) => b[3] - b[1] >= 0.45 * medH);
+    if (tall.length >= 2 && tall.length < boxes.length) boxes = tall;
+    const W = canvas.width, H = canvas.height;
+    const data = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    const con = boxes.map((b) => {
+      const x1 = Math.max(0, Math.floor(b[0])), x2 = Math.min(W, Math.ceil(b[2]));
+      const y1 = Math.max(0, Math.floor(b[1])), y2 = Math.min(H, Math.ceil(b[3]));
+      const hist = new Uint32Array(256);
+      let n = 0;
+      for (let y = y1; y < y2; y++) {
+        for (let x = x1; x < x2; x++) {
+          const p = (y * W + x) * 4;
+          hist[(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]) | 0]++;
+          n++;
+        }
+      }
+      if (n < 16) return 255;
+      const pct = (q) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= q * n) return v; } return 255; };
+      if (pct(0.5) < 110) return 255; // light text on a dark background: not handled here
+      return pct(0.9) - pct(0.03);
+    });
+    const ref = [...con].sort((a, b) => a - b)[Math.floor(con.length * 0.75)];
+    if (ref < 60) return boxes;
+    const keep = boxes.filter((_, i) => con[i] >= 0.33 * ref);
+    return keep.length ? keep : boxes;
+  }
+
+  /**
+   * True when the two sides of a gutter are the two HALVES of the same rows (Lao klon poems,
+   * song lyrics, two-part verse lines), not two pages / two text columns -> read row by row.
+   * Same rule as lao_ocr/doc_filters.py looks_like_paired_rows().
+   */
+  looksLikePairedRows(left, right, lh, gap) {
+    if (gap > 8 * lh || Math.min(left.length, right.length) < 3) return false;
+    const partnerRate = (src, dst) => {
+      let hit = 0;
+      for (const a of src) {
+        for (const b of dst) {
+          const ov = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+          if (ov > 0.5 * Math.min(a[3] - a[1], b[3] - b[1])) { hit++; break; }
+        }
+      }
+      return hit / src.length;
+    };
+    if (Math.min(partnerRate(left, right), partnerRate(right, left)) < 0.6) return false;
+    const widths = [...left, ...right].map((b) => b[2] - b[0]).sort((x, y) => x - y);
+    const median = widths[Math.floor(widths.length / 2)];
+    const lw = left.map((b) => b[2] - b[0]);
+    const mean = lw.reduce((s, v) => s + v, 0) / lw.length;
+    const sd = Math.sqrt(lw.reduce((s, v) => s + (v - mean) * (v - mean), 0) / lw.length);
+    return median < 14 * lh || sd / Math.max(1, mean) > 0.25;
+  }
+
   splitMultiPageBlocks(boxes, lh, depth = 0) {
     if (boxes.length < 4 || depth >= 4) return [boxes];
     let bx1 = 1e9, by1 = 1e9, bx2 = -1e9, by2 = -1e9;
@@ -316,7 +435,7 @@ class OfflineLaoOCR {
       if (bestMidX > 0 && bestG >= Math.max(1.5 * lh, 0.025 * bw)) {
         const left = boxes.filter((b) => (b[0] + b[2]) * 0.5 < bestMidX);
         const right = boxes.filter((b) => (b[0] + b[2]) * 0.5 >= bestMidX);
-        if (left.length >= 3 && right.length >= 3) {
+        if (left.length >= 3 && right.length >= 3 && !this.looksLikePairedRows(left, right, lh, bestG)) {
           return [
             ...this.splitMultiPageBlocks(left, lh, depth + 1),
             ...this.splitMultiPageBlocks(right, lh, depth + 1)
@@ -367,7 +486,30 @@ class OfflineLaoOCR {
     return out;
   }
 
-  async detectRows(canvas, a4Mode = true) {
+  /** Rotate a canvas around its center by angleDeg (degrees) on a white background. */
+  rotateCanvas(srcCanvas, angleDeg) {
+    const rad = (angleDeg * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const W = srcCanvas.width;
+    const H = srcCanvas.height;
+    const nW = Math.ceil(W * cos + H * sin);
+    const nH = Math.ceil(H * cos + W * sin);
+    const out = document.createElement("canvas");
+    out.width = nW;
+    out.height = nH;
+    const ctx = out.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, nW, nH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.translate(nW / 2, nH / 2);
+    ctx.rotate(rad);
+    ctx.drawImage(srcCanvas, -W / 2, -H / 2);
+    return out;
+  }
+
+  async detectRows(canvas, a4Mode = true, allowDeskew = false) {
     const W = canvas.width;
     const H = canvas.height;
     if (!a4Mode && H <= 140 && W >= 1.8 * H) {
@@ -457,53 +599,59 @@ class OfflineLaoOCR {
           bObj._coreY1 = minY * sy;
           bObj._coreY2 = (maxY + 1) * sy;
           bObj._coreH = Math.max(4, bh * sy);
-          // Attach smoothed column centerline profile for wavy/tilted line dewarping
-          if (bw >= 10) {
-            const cMin = new Float32Array(bw).fill(1e9);
-            const cMax = new Float32Array(bw).fill(-1e9);
+          // Compute linear-regression tilt angle of wide text lines for whole-page auto-deskew
+          if (bw >= 40 && bw / Math.max(1, bh) >= 3.5 && count >= 40) {
+            let sumX = 0, sumY = 0;
             for (let k = 0; k < count; k++) {
               const p = compPts[k];
-              const px = (p % dw) - minX;
-              const py = (p - (p % dw)) / dw;
-              if (py < cMin[px]) cMin[px] = py;
-              if (py > cMax[px]) cMax[px] = py;
+              const px = p % dw;
+              const py = (p - px) / dw;
+              sumX += px;
+              sumY += py;
             }
-            let lastMin = minY, lastMax = maxY;
-            const hs = [];
-            for (let c = 0; c < bw; c++) {
-              if (cMin[c] <= cMax[c]) {
-                lastMin = cMin[c]; lastMax = cMax[c];
-                hs.push((cMax[c] - cMin[c] + 1) * sy);
-              } else { cMin[c] = lastMin; cMax[c] = lastMax; }
+            const xm = sumX / count;
+            const ym = sumY / count;
+            let num = 0, den = 0;
+            for (let k = 0; k < count; k++) {
+              const p = compPts[k];
+              const px = (p % dw) - xm;
+              const py = ((p - (p % dw)) / dw) - ym;
+              num += px * py;
+              den += px * px;
             }
-            hs.sort((a, b) => a - b);
-            const medH = hs.length ? hs[Math.floor(hs.length * 0.65)] : bh * sy;
-            const win = Math.max(2, Math.min(12, Math.floor(bw / 8)));
-            const colTop = new Float32Array(bw);
-            const colBot = new Float32Array(bw);
-            for (let c = 0; c < bw; c++) {
-              let sMid = 0, n = 0;
-              for (let j = Math.max(0, c - win); j <= Math.min(bw - 1, c + win); j++) {
-                sMid += ((cMin[j] + cMax[j] + 1) * 0.5) * sy;
-                n++;
-              }
-              const mid = sMid / Math.max(1, n);
-              colTop[c] = Math.max(0, mid - medH * 0.5 - Math.max(4, medH * 0.52));
-              colBot[c] = Math.min(H, mid + medH * 0.5 + Math.max(3, medH * 0.44));
+            if (den > 1) {
+              const ang = Math.atan((num / den) * (sy / sx)) * (180 / Math.PI);
+              if (Math.abs(ang) <= 22) bObj._angle = ang;
             }
-            bObj._colTop = colTop;
-            bObj._colBot = colBot;
-            bObj._medH = medH * 1.96;
           }
           boxes.push(bObj);
         }
       }
     }
 
-    if (boxes.length === 0) return [[[0, 0, W, H]]];
+    if (boxes.length === 0) return { rows: [[[0, 0, W, H]]], canvas };
+
+    // Whole-page auto-deskew: if scanned PDF/photo is tilted >= 0.40 deg, rotate full canvas
+    // so every text line is 100% horizontal before cropping (prevents line-clipping & tearing!)
+    if (allowDeskew) {
+      const angs = boxes.map((b) => b._angle).filter((a) => a !== undefined).sort((a, b) => a - b);
+      if (angs.length >= 2) {
+        const medAng = angs[Math.floor(angs.length / 2)];
+        if (Math.abs(medAng) >= 0.40 && Math.abs(medAng) <= 22.0) {
+          const straightCanvas = this.rotateCanvas(canvas, -medAng);
+          return this.detectRows(straightCanvas, a4Mode, false);
+        }
+      }
+    }
 
     // Smart Ink-Aware + Neighbor-Clamped Box Refinement:
     // prevents clipping Lao tall stems / top marks / bottom vowels (ຸ ູ ຼ) while NEVER swallowing adjacent lines
+    // Faint show-through / ghost boxes go FIRST: otherwise they clamp the upward expansion of the
+    // real line below them and its tone marks (e.g. ກ້ອມ -> ກອມ) get cut off.
+    const merged = this.mergeOrphanMarks(boxes);
+    if (merged.length !== boxes.length) boxes.splice(0, boxes.length, ...merged);
+    const faintKept = this.dropFaintBoxes(canvas, boxes);
+    if (faintKept.length !== boxes.length) boxes.splice(0, boxes.length, ...faintKept);
     this.refineBoxesInkAware(canvas, boxes);
 
     // Filter out giant icon/watermark/ornament boxes (square blobs > 2.8x median line height)
@@ -543,7 +691,7 @@ class OfflineLaoOCR {
       }
       rows.push(...blkRows);
     }
-    return rows;
+    return { rows, canvas };
   }
 
   /**
@@ -669,75 +817,41 @@ class OfflineLaoOCR {
   async recognizeCrop(canvas, box, modelMode = "lao") {
     const [x1, y1, x2, y2] = box;
     const cw = Math.max(1, x2 - x1);
-    const ch = box._medH ? Math.max(8, box._medH) : Math.max(1, y2 - y1);
+    const ch = Math.max(1, y2 - y1);
     const H = 48;
-    let newW = Math.max(16, Math.round(cw * (H / ch)));
-    if (newW > 1600) newW = 1600;
-    newW = Math.max(8, Math.round(newW / 8) * 8);
-
-    const tmp = document.createElement("canvas");
-    tmp.width = newW;
-    tmp.height = H;
-    const ctx = tmp.getContext("2d", { willReadFrequently: true });
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, newW, H);
-
-    // Only slice-dewarp if the line is genuinely tilted/curved (variation >= max(5px, 14% of height));
-    // on straight book/PDF lines, a single smooth drawImage preserves thin 2px Lao tone marks (່ ້)!
-    let needsDewarp = false;
-    if (box._colTop && box._colBot && box._colTop.length >= 10) {
-      let minT = 1e9, maxT = -1e9;
-      for (let c = 0; c < box._colTop.length; c++) {
-        if (box._colTop[c] < minT) minT = box._colTop[c];
-        if (box._colTop[c] > maxT) maxT = box._colTop[c];
-      }
-      needsDewarp = (maxT - minT) >= Math.max(5, ch * 0.14);
-    }
-
-    if (needsDewarp) {
-      const nCols = box._colTop.length;
-      const slices = Math.min(48, Math.max(12, Math.floor(newW / 8)));
-      for (let s = 0; s < slices; s++) {
-        const u0 = s / slices;
-        const u1 = (s + 1) / slices;
-        const uMid = (u0 + u1) * 0.5;
-        const ci = Math.min(nCols - 1, Math.floor(uMid * nCols));
-        const sy1 = box._colTop[ci];
-        const sy2 = box._colBot[ci];
-        const sx1 = x1 + u0 * cw;
-        const sW = Math.max(1, (u1 - u0) * cw);
-        const dx1 = Math.floor(u0 * newW);
-        const dW = Math.max(1, Math.ceil(u1 * newW) - dx1);
-        ctx.drawImage(canvas, sx1, sy1, sW, Math.max(4, sy2 - sy1), dx1, 0, dW, H);
-      }
-    } else {
-      ctx.drawImage(canvas, x1, y1, cw, Math.max(1, y2 - y1), 0, 0, newW, H);
-    }
-    const { data } = ctx.getImageData(0, 0, newW, H);
-
-    const hw = newW * H;
-    const input = new Float32Array(3 * hw);
-    for (let i = 0; i < hw; i++) {
-      const gray = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-      const v = gray / 127.5 - 1.0;
-      input[i] = v;
-      input[hw + i] = v;
-      input[2 * hw + i] = v;
-    }
-
     const useThai = modelMode === "thai";
     const sess = useThai ? this.thaiSession : this.laoSession;
     const chars = useThai ? this.thaiChars : this.laoChars;
-    const tensor = new ort.Tensor("float32", input, [1, 3, H, newW]);
-    const res = await sess.run({ x: tensor });
-    const out = res[sess.outputNames[0]];
-    const T = out.dims[1];
-    const C = out.dims[2];
-    const rawOut = out.data;
 
-    const toSoftmax = (src) => {
+    // Crop [x1, sy1..sy2] -> 48px-high grey tensor, optionally stretched horizontally (xScale).
+    // Width is NOT capped at 1600 any more (long A4 lines were squashed); same limit as Python (4096).
+    const makeInput = (xScale, sy1, sy2) => {
+      const sh = Math.max(1, sy2 - sy1);
+      let newW = Math.max(16, Math.round(cw * (H / sh) * xScale));
+      if (newW > 4096) newW = 4096;
+      newW = Math.max(8, Math.round(newW / 8) * 8);
+      const tmp = document.createElement("canvas");
+      tmp.width = newW;
+      tmp.height = H;
+      const ctx = tmp.getContext("2d", { willReadFrequently: true });
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, newW, H);
+      ctx.drawImage(canvas, x1, sy1, cw, sh, 0, 0, newW, H);
+      const { data } = ctx.getImageData(0, 0, newW, H);
+      const hw = newW * H;
+      const input = new Float32Array(3 * hw);
+      for (let i = 0; i < hw; i++) {
+        const v = (0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]) / 127.5 - 1.0;
+        input[i] = v;
+        input[hw + i] = v;
+        input[2 * hw + i] = v;
+      }
+      return { input, newW };
+    };
+
+    const toSoftmax = (src, T, C) => {
       const sm = new Float32Array(T * C);
       for (let t = 0; t < T; t++) {
         const base = t * C;
@@ -755,8 +869,6 @@ class OfflineLaoOCR {
       return sm;
     };
 
-    let probs = toSoftmax(rawOut);
-
     let blockFn = null;
     if (modelMode === "lao") {
       blockFn = (c) => this.laoIsThai[c] || this.laoIsLatin[c];
@@ -764,7 +876,7 @@ class OfflineLaoOCR {
       blockFn = (c) => this.laoIsThai[c];
     }
 
-    const evalConf = (pArr) => {
+    const evalConf = (pArr, T, C) => {
       let cSum = 0, cCnt = 0, prevC = -1, gTxt = "";
       for (let t = 0; t < T; t++) {
         const base = t * C;
@@ -784,30 +896,39 @@ class OfflineLaoOCR {
       return { conf: cCnt > 0 ? cSum / cCnt : 0, greedy: gTxt };
     };
 
-    let { conf, greedy } = evalConf(probs);
-    // Low-Confidence TTA: if mean conf < 0.88, re-read with slightly wider top/bottom margin and average probs
-    if (conf < 0.88 && !needsDewarp && (y2 - y1) >= 12) {
-      const ty1 = Math.max(0, y1 - Math.max(3, Math.round((y2 - y1) * 0.10)));
-      const ty2 = Math.min(canvas.height, y2 + Math.max(2, Math.round((y2 - y1) * 0.08)));
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, newW, H);
-      ctx.drawImage(canvas, x1, ty1, cw, Math.max(1, ty2 - ty1), 0, 0, newW, H);
-      const d2 = ctx.getImageData(0, 0, newW, H).data;
-      const in2 = new Float32Array(3 * hw);
-      for (let i = 0; i < hw; i++) {
-        const v = (0.299 * d2[i * 4] + 0.587 * d2[i * 4 + 1] + 0.114 * d2[i * 4 + 2]) / 127.5 - 1.0;
-        in2[i] = v; in2[hw + i] = v; in2[2 * hw + i] = v;
+    const readAt = async (xScale, sy1 = y1, sy2 = y2) => {
+      const { input, newW } = makeInput(xScale, sy1, sy2);
+      const res = await sess.run({ x: new ort.Tensor("float32", input, [1, 3, H, newW]) });
+      const out = res[sess.outputNames[0]];
+      const T = out.dims[1];
+      const C = out.dims[2];
+      const probs = toSoftmax(out.data, T, C);
+      return { probs, T, C, ...evalConf(probs, T, C) };
+    };
+
+    // Width test-time augmentation (same as lao_ocr/layout.py best_width_probs): crowded lines
+    // (receipts, condensed/decorative fonts, small screen text) give CTC too few frames per letter,
+    // so tone marks (່ ້), sub-vowels (ຸ ູ) and repeated digits ("100,000") get dropped. An unsure
+    // line is re-read stretched 1.25x / 1.45x and the most confident reading wins.
+    // Eval (r18, greedy): receipts 9.9% -> 3.4% CER, 343 fonts 7.8% -> 1.8%, real PDFs unchanged.
+    let best = await readAt(1.0);
+    if (best.conf < 0.97 && ch >= 8) {
+      if (!useThai) {  // measured on the Lao recognizer only
+        for (const s of [1.25, 1.45]) {
+          const r = await readAt(s);
+          if (r.conf > best.conf) best = r;
+        }
       }
-      const res2 = await sess.run({ x: new ort.Tensor("float32", in2, [1, 3, H, newW]) });
-      const out2 = res2[sess.outputNames[0]];
-      if (out2.dims[1] === T && out2.dims[2] === C) {
-        const p2 = toSoftmax(out2.data);
-        for (let i = 0; i < probs.length; i++) probs[i] = 0.5 * (probs[i] + p2[i]);
-        const ev2 = evalConf(probs);
-        conf = ev2.conf;
-        greedy = ev2.greedy;
+      // Still unsure: maybe a tone mark / sub-vowel was clipped -> slightly taller crop.
+      if (best.conf < 0.88 && ch >= 12) {
+        const ty1 = Math.max(0, y1 - Math.max(3, Math.round(ch * 0.10)));
+        const ty2 = Math.min(canvas.height, y2 + Math.max(2, Math.round(ch * 0.08)));
+        const r = await readAt(1.0, ty1, ty2);
+        if (r.conf > best.conf) best = r;
       }
     }
+    const { probs, T, C } = best;
+    let { conf, greedy } = best;
 
     this._lastConf = conf;
     if (useThai) return greedy.trim();
@@ -901,6 +1022,26 @@ class OfflineLaoOCR {
       }
       return out;
     });
+  }
+
+  /** Join the cells of one row. Dotted leaders (table of contents "title ....... 278") become one
+   *  uniform leader; a single dot + wide gap before a number counts as a leader too (faint dots).
+   *  Same rule as lao_ocr/doc_filters.py join_row_cells(). */
+  joinRowCells(texts, gaps, lh) {
+    const LEADER = " .......... ";
+    const DIGIT = /^[0-9\u0ED0-\u0ED9\u0E50-\u0E59]/;
+    const mid = /\s*(?:[.·_]{3,}|…{2,}|[.…]{3,})[.…·_\s]*(?=[0-9\u0ED0-\u0ED9\u0E50-\u0E59])/g;
+    let out = "";
+    texts.forEach((raw, k) => {
+      const t = raw.replace(mid, LEADER);
+      if (k === 0) { out = t; return; }
+      const wide = gaps && gaps[k - 1] > 2.5 * lh;
+      const endsLeader = /\s*[.…·_]{2,}[.…·_\s]*$/.test(out);
+      const endsDot = /[.…]\s*$/.test(out);
+      if (DIGIT.test(t) && (endsLeader || (wide && endsDot))) out = out.replace(/[\s.…·_]+$/, "") + LEADER + t;
+      else out += (wide ? "      " : "   ") + t;
+    });
+    return out;
   }
 
   /** Format structured row boxes into 4 layout modes: 'paragraph' | 'exact' | 'markdown' | 'two_col'
@@ -1017,25 +1158,26 @@ class OfflineLaoOCR {
         return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
       }
 
-      // Default: 'paragraph' — smart paragraph grouping by vertical gaps & first-line indentation
+      // Default: 'paragraph' — keep the page's indentation (2 spaces per ~line height, for EVERY
+      // row), blank line only where the page has a real vertical gap, uniform dotted leaders.
+      // Same rules as lao_ocr/doc_filters.py format_blocks_text().
       const leftPositions = rows.map((r) => r[0].box[0]).sort((a, b) => a - b);
-      const bodyLeft = leftPositions[Math.floor(leftPositions.length * 0.25)] || 0;
+      const bodyLeft = leftPositions[Math.floor(leftPositions.length * 0.1)] || 0;
       const out = [];
       let prevY2 = null;
       for (const r of rows) {
         const y1 = Math.min(...r.map((x) => x.box[1]));
         const y2 = Math.max(...r.map((x) => x.box[3]));
         const x1 = r[0].box[0];
-        const txt = r.map((x) => x.text).join("   ");
-        const isIndented = x1 - bodyLeft > lh * 1.15 && r.length === 1;
+        const gaps = r.slice(1).map((x, k) => x.box[0] - r[k].box[2]);
+        const txt = this.joinRowCells(r.map((x) => x.text), gaps, lh);
+        const indent = Math.min(12, Math.max(0, Math.round((x1 - bodyLeft) / lh)) * 2);
         const bigGap = prevY2 !== null && y1 - prevY2 > lh * 1.15;
-        if ((bigGap || isIndented) && out.length && out[out.length - 1] !== "") {
-          out.push("");
-        }
-        out.push((isIndented ? "    " : "") + txt);
+        if (bigGap && out.length && out[out.length - 1] !== "") out.push("");
+        out.push(" ".repeat(indent) + txt);
         prevY2 = y2;
       }
-      return out.join("\n").trim();
+      return out.join("\n").replace(/^\n+|\s+$/g, "");
     };
 
     const sep = mode === "markdown" && blockLists.length > 1 ? "\n\n---\n\n" : "\n\n";
@@ -1045,8 +1187,10 @@ class OfflineLaoOCR {
   async readCanvas(canvas, modelMode = "auto", a4Mode = true, onStatus = null, layoutMode = "paragraph", onProgress = null, shouldCancel = null) {
     const t0 = performance.now();
     const cleanCanvas = a4Mode ? this.cleanStampsAndWatermarks(canvas) : canvas;
-    const workCanvas = a4Mode ? this.enhanceA4Canvas(cleanCanvas) : cleanCanvas;
-    const rows = await this.detectRows(workCanvas, a4Mode);
+    let workCanvas = a4Mode ? this.enhanceA4Canvas(cleanCanvas) : cleanCanvas;
+    const detRes = await this.detectRows(workCanvas, a4Mode, a4Mode);
+    const rows = Array.isArray(detRes) ? detRes : detRes.rows;
+    if (detRes && detRes.canvas) workCanvas = detRes.canvas;
     const flatBoxes = rows.flat();
     const totalBoxes = Math.max(1, flatBoxes.length);
 

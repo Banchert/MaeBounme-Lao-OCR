@@ -90,29 +90,117 @@ function styleSpanCss(cat) {
   return `color:${color};font-weight:${s.bold ? "700" : "400"};font-style:${s.italic ? "italic" : "normal"};`;
 }
 
+// ---- words to check (lao_syllable.js): impossible marks, known misspellings, cut words, not in dictionary
+let hlBadForms = null;
+let hlSpans = [];
+fetch(chrome.runtime.getURL("models/lao_badforms.json"))
+  .then((r) => r.json())
+  .then((arr) => { hlBadForms = new Set(arr); if (outputText.value) applyTypographyAndPreview(); })
+  .catch(() => { hlBadForms = new Set(); });
+
+function suspectSpansFor(raw) {
+  if (!window.LaoSyllable || !raw) return [];
+  try {
+    return LaoSyllable.suspectSpans(raw, { lex: ocr && ocr.laoLex, badForms: hlBadForms, unknown: true });
+  } catch (_) {
+    return [];
+  }
+}
+
 function colorizeTextToHtml(raw) {
-  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  // Split into Numbers (Arabic + Lao + Thai digits), English words, and Main (Lao/Thai/other)
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  if (!raw) return `<span style="color:#94a3b8">${esc(outputText.placeholder)}</span>`;
+  // Base colour per char: Numbers (Arabic + Lao + Thai digits), English words, Main (Lao/Thai/other)
+  const base = new Array(raw.length).fill("main");
   const re = /([0-9໐-໙๐-๙]+(?:[.,:/\-][0-9໐-໙๐-๙]+)*)|([A-Za-z]+(?:['’\-][A-Za-z]+)*)/g;
-  let html = "";
-  let last = 0;
   let m;
   while ((m = re.exec(raw)) !== null) {
-    if (m.index > last) {
-      html += `<span style="${styleSpanCss("main")}">${esc(raw.slice(last, m.index))}</span>`;
-    }
-    if (m[1]) {
-      html += `<span class="tok-num" style="${styleSpanCss("num")}">${esc(m[1])}</span>`;
-    } else if (m[2]) {
-      html += `<span class="tok-en" style="${styleSpanCss("en")}">${esc(m[2])}</span>`;
-    }
-    last = re.lastIndex;
+    for (let i = m.index; i < re.lastIndex; i++) base[i] = m[1] ? "num" : "en";
   }
-  if (last < raw.length) {
-    html += `<span style="${styleSpanCss("main")}">${esc(raw.slice(last))}</span>`;
+  hlSpans = suspectSpansFor(raw);
+  const hl = new Array(raw.length).fill(-1);
+  hlSpans.forEach((s, k) => { for (let i = s.start; i < s.end; i++) hl[i] = k; });
+  const labels = (window.LaoSyllable && (LaoSyllable.LABELS[uiLang] || LaoSyllable.LABELS.lo)) || {};
+  const counts = {};
+  let html = "";
+  let i = 0;
+  while (i < raw.length) {
+    let j = i + 1;
+    while (j < raw.length && base[j] === base[i] && hl[j] === hl[i]) j++;
+    const chunk = esc(raw.slice(i, j));
+    const cls = base[i] === "num" ? ' class="tok-num"' : base[i] === "en" ? ' class="tok-en"' : "";
+    if (hl[i] >= 0) {
+      const s = hlSpans[hl[i]];
+      const col = LaoSyllable.COLORS[s.kind];
+      const tip = labels[s.kind] + (s.suggestions.length ? " → " + s.suggestions.join(" / ") : "");
+      html += `<span${cls} data-hl="${hl[i]}" title="${esc(tip)}" style="${styleSpanCss(base[i])}background:${col.bg};` +
+        `border-bottom:2px ${s.kind === "cut" ? "dashed" : "solid"} ${col.line};border-radius:3px;cursor:pointer;">${chunk}</span>`;
+    } else {
+      html += `<span${cls} style="${styleSpanCss(base[i])}">${chunk}</span>`;
+    }
+    i = j;
   }
-  return html || `<span style="color:#94a3b8">${esc(outputText.placeholder)}</span>`;
+  hlSpans.forEach((s) => { counts[s.kind] = (counts[s.kind] || 0) + 1; });
+  if (hlSpans.length) {
+    const kinds = ["bad", "typo", "cut", "unknown"].filter((k) => counts[k]);
+    const legend = kinds.map((k) => `<span class="hl-chip" style="background:${LaoSyllable.COLORS[k].bg};` +
+      `border-color:${LaoSyllable.COLORS[k].line}">${esc(labels[k])}: ${counts[k]}</span>`).join("");
+    html = `<div class="hl-legend">🔍 ${legend}</div>` + html;
+  }
+  return html;
 }
+
+// click a highlighted word -> small menu with suggested replacements
+function closeHlMenu() {
+  document.querySelectorAll(".hl-menu").forEach((el) => el.remove());
+}
+document.addEventListener("click", (e) => {
+  const span = e.target.closest && e.target.closest("[data-hl]");
+  if (!span || !richPreview.contains(span)) {
+    if (!e.target.closest || !e.target.closest(".hl-menu")) closeHlMenu();
+    return;
+  }
+  closeHlMenu();
+  const s = hlSpans[+span.dataset.hl];
+  if (!s) return;
+  const menu = document.createElement("div");
+  menu.className = "hl-menu";
+  const labels = LaoSyllable.LABELS[uiLang] || LaoSyllable.LABELS.lo;
+  const head = document.createElement("div");
+  head.className = "hl-menu-head";
+  head.textContent = labels[s.kind];
+  menu.appendChild(head);
+  const replace = (word) => {
+    const v = outputText.value;
+    outputText.value = v.slice(0, s.start) + word + v.slice(s.end);
+    closeHlMenu();
+    applyTypographyAndPreview();
+  };
+  s.suggestions.forEach((w) => {
+    const b = document.createElement("button");
+    b.className = "hl-sug";
+    b.textContent = w;
+    b.style.fontFamily = fontSelect.value;
+    b.addEventListener("click", (ev) => { ev.stopPropagation(); replace(w); });
+    menu.appendChild(b);
+  });
+  const edit = document.createElement("button");
+  edit.className = "hl-edit";
+  edit.textContent = uiLang === "en" ? "✏️ Edit here" : uiLang === "th" ? "✏️ แก้เอง" : "✏️ ແກ້ເອງ";
+  edit.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeHlMenu();
+    colorProofreadMode = false;
+    applyTypographyAndPreview();
+    outputText.focus();
+    outputText.setSelectionRange(s.start, s.end);
+  });
+  menu.appendChild(edit);
+  const r = span.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(window.innerWidth - 220, r.left)) + "px";
+  menu.style.top = (r.bottom + 4) + "px";
+  document.body.appendChild(menu);
+});
 
 function applyTypographyAndPreview() {
   const fam = fontSelect.value;
@@ -225,9 +313,9 @@ function applyUiLang(lang) {
     en: "If this tool helps you, voluntary coffee donations are warmly appreciated:"
   };
   const promoMap = {
-    lo: ["⚡ ໄວ Offline 100%", "🎯 ແມ່ນຍຳ 99.9%", "📚 ບໍ່ຈຳກັດເອກະສານ (A4/ໜັງສື/ຕາຕະລາງ/ລາຍມື)"],
-    th: ["⚡ เร็ว Offline 100%", "🎯 แม่นยำสูงสุด 99.9%", "📚 ไม่จำกัดเอกสาร (A4/หนังสือ/ตาราง/ภาพถ่าย/ลายมือ)"],
-    en: ["⚡ Fast 100% Offline", "🎯 Up to 99.9% Accuracy", "📚 Any Document (A4 / Books / Tables / Handwriting)"]
+    lo: ["⚡ Offline 100%", "🔒 ຂໍ້ມູນບໍ່ອອກຈາກເຄື່ອງ", "📚 A4 / ໜັງສື / ໃບບິນ / PDF"],
+    th: ["⚡ Offline 100%", "🔒 ข้อมูลไม่ออกจากเครื่อง", "📚 A4 / หนังสือ / ใบเสร็จ / PDF"],
+    en: ["⚡ 100% Offline", "🔒 Nothing leaves your device", "📚 A4 / Books / Receipts / PDF"]
   };
   promoTags.innerHTML = (promoMap[uiLang] || promoMap.lo)
     .map((s) => `<span class="promo-pill">${s}</span>`)

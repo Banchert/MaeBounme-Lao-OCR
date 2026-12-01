@@ -28,6 +28,12 @@
 - **💡 Built-in Lao Lexicon & Word Suggestions** — Offline Lao vocabulary post-correction and tap-to-fix word suggestions.
 - **📑 Side-by-Side Comparison & Export** — Compare original document alongside OCR output, color-coded proofreading, 1-tap copy, and free `.txt` / `.md` / Word (`.docx`) export.
 - **🕊️ Free Forever** — Zero ads, zero subscriptions, zero page limits.
+- **🤖 Optional Gemma AI Word Checker (Web App, new)** — Switch *"ให้ Gemma ช่วยตรวจคำ"* on or off next to the Scan button. When on, a Lao-tuned Gemma model picks the right word among the OCR's own alternatives (it can never invent text) and only changes a word when it is ≥ 90% sure.
+
+### 🆕 What's new (December 2026)
+- **Lao Round 20 recognizer** (web app, Chrome extension v1.6.0, `models/rec.onnx`): trained on full document pages with all 343 Lao fonts. Accuracy per character: Lao books 99.99% • government PDFs 99.94% • real documents 99.4% • special terms 99.0% • unseen fonts 95.2%.
+- **Gemma word checker for the web app** (optional, off by default): `models/gemma-lao-corrector-lora/` is a LoRA adapter (48 MB) for [google/gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it) (Apache-2.0, ~10 GB, downloaded automatically on first use or placed in `models/gemma-4-E2B-it/`). Needs an NVIDIA GPU with ~10 GB free; the OCR works without it. Code: `webapp/lao_ocr/llm_correct.py`.
+  - On held-out OCR errors it fixes ~40% of fixable words while changing only 0.6% of correct words. On already-clean documents the gain is small, so it is best for unusual fonts or blurry scans.
 
 ---
 

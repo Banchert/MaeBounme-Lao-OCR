@@ -416,11 +416,45 @@ def is_junk_line(text: str) -> bool:
     return len(core) <= 1 and len(t) >= 3
 
 
-def to_tensor(gray_crop: np.ndarray, max_width: int = 4096) -> np.ndarray:
-    """Same preprocessing as lao_ocr.core.preprocess (training), numpy only."""
+def to_tensor(gray_crop: np.ndarray, max_width: int = 4096, x_scale: float = 1.0) -> np.ndarray:
+    """Same preprocessing as lao_ocr.core.preprocess (training), numpy only.
+    x_scale > 1 stretches the line horizontally (more CTC frames per letter)."""
     h, w = gray_crop.shape[:2]
-    width = max(8, int(np.ceil((48 * w / h) / 8)) * 8)
+    width = max(8, int(np.ceil((48 * w * x_scale / h) / 8)) * 8)
     width = min(width, max_width)
     g = cv2.resize(gray_crop, (width, 48), interpolation=cv2.INTER_AREA if h > 48 else cv2.INTER_LINEAR)
     v = g.astype(np.float32) / 127.5 - 1.0
     return np.repeat(v[None, None], 3, axis=1)
+
+
+# Width test-time augmentation.  Crowded lines (receipts, condensed / decorative fonts, small
+# screen text) give the CTC head too few frames per letter, so it drops tone marks (່ ້),
+# sub-vowels (ຸ ູ) and repeated digits ("100,000" -> "10,00").  A line the model is unsure about
+# is re-read stretched 1.25x / 1.45x and the most confident reading wins; confident lines are
+# never touched.  Measured with greedy decoding (eval sets, 300 lines each, model r18):
+#   receipts 9.90% -> 3.41% CER, 343-font val 7.79% -> 1.81%, domain words 1.88% -> 0.71%,
+#   real PDFs / books / English unchanged.  Same constants in the Chrome extension and mobile app.
+TTA_SCALES = (1.0, 1.25, 1.45)
+TTA_GATE = 0.97
+
+
+def _greedy_conf(p: np.ndarray) -> float:
+    """mean probability of the characters a greedy CTC decode emits (blank = 0)"""
+    idx = p.argmax(-1)
+    keep = (idx != 0) & np.concatenate([[True], idx[1:] != idx[:-1]])
+    return float(p.max(-1)[keep].mean()) if keep.any() else 0.0
+
+
+def best_width_probs(probs_fn, gray_crop: np.ndarray, scales=TTA_SCALES, gate: float = TTA_GATE) -> np.ndarray:
+    """probs_fn(tensor) -> (T, C) probabilities.  Returns the probabilities of the most confident
+    width (see TTA_SCALES above)."""
+    best = probs_fn(to_tensor(gray_crop))
+    best_c = _greedy_conf(best)
+    if best_c >= gate or gray_crop.shape[0] < 8:
+        return best
+    for s in scales[1:]:
+        p = probs_fn(to_tensor(gray_crop, x_scale=s))
+        c = _greedy_conf(p)
+        if c > best_c:
+            best, best_c = p, c
+    return best
