@@ -2,14 +2,16 @@
  * Real 100% Offline Lao + Thai + English OCR Engine for Android & iOS
  * Powered by onnxruntime-react-native + pure-JS jpeg-js pixel decoder:
  *  - Detector : PP-OCRv6 DB Detector (det.onnx)
- *  - Lao Model: MaeBounme Lao-OCR Round 15 All-Conditions Master (rec.onnx, Apache-2.0)
+ *  - Lao Model: MaeBounme Lao-OCR Round 20 (full document pages, 343 fonts) (rec.onnx, Apache-2.0)
  *  - Thai Model: MaeBounme Thai Print R2 + Siam Rath Tripitaka (thai_rec.onnx, Apache-2.0)
  */
 import { Asset } from "expo-asset";
 import * as FileSystem from "expo-file-system";
 import * as ImageManipulator from "expo-image-manipulator";
 import { Buffer } from "buffer";
-import { beamDecodeCTC, CompactCharLM } from "./charLm";
+import { beamDecodeCTC, beamDecodeNBest, CompactCharLM } from "./charLm";
+// Optional small Gemma word checker (JS port shared with the Chrome extension: lao_gemma_small.js)
+const { LaoGemmaSmall } = require("./laoGemmaSmall.js");
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const jpeg = require("jpeg-js");
@@ -56,6 +58,26 @@ function getLaoLexicon(): Map<string, number> {
     }
   }
   return laoLexMap;
+}
+
+// ---- words to check (laoSyllable.js = JS port of lao_ocr/lao_syllable.py; keep in sync with the extension copy)
+export type SyllableSpan = { start: number; end: number; kind: "bad" | "typo" | "cut" | "unknown"; suggestions: string[] };
+const LaoSyllable = require("./laoSyllable.js");
+let laoBadForms: Set<string> | null = null;
+
+export const SYLLABLE_LABELS: Record<string, Record<string, string>> = LaoSyllable.LABELS;
+export const SYLLABLE_COLORS: Record<string, { bg: string; line: string }> = LaoSyllable.COLORS;
+
+/** Impossible vowel/tone positions, known misspellings, words cut at the line edge, words not in the
+ *  dictionary — offsets into `text`; nothing is changed. */
+export function findSyllableSuspects(text: string, unknown = true): SyllableSpan[] {
+  if (!text) return [];
+  try {
+    if (!laoBadForms) laoBadForms = new Set<string>(require("../../assets/models/lao_badforms.json"));
+    return LaoSyllable.suspectSpans(text, { lex: getLaoLexicon(), badForms: laoBadForms, unknown });
+  } catch (_) {
+    return [];
+  }
 }
 
 function repairLaoToken(tok: string, lex: Map<string, number>): string {
@@ -240,6 +262,8 @@ export interface OcrResult {
   avgConf: number;
   /** Map of low-confidence words (< 85% CTC confidence) -> lowest confidence percentage (0-100) */
   lowConfWords: Record<string, number>;
+  /** words changed by the Gemma word checker (null = not used / not available) */
+  gemmaChanges?: number | null;
 }
 
 interface RawRGBA {
@@ -250,6 +274,10 @@ interface RawRGBA {
 
 interface DetectedLine {
   box: [number, number, number, number];
+  /** tight detector box (before padding), used for mark merging / faint filtering / layout */
+  core?: [number, number, number, number];
+  /** visual row index (cells of one row: title + page number, two halves of a verse line) */
+  row?: number;
   /** Smoothed per-column top/bottom Y in image coordinates for wavy/tilted line dewarping */
   colTop?: Float32Array;
   colBot?: Float32Array;
@@ -266,6 +294,27 @@ class MobileLaoOcrEngine {
   private lastConf = 0;
   private lastLowConfWords: Record<string, number> = {};
   private charLM: CompactCharLM | null = null;
+  private gemma: any = null;
+  private gemmaErr: string | null = null;
+  private nb: Map<string, string[]> | null = null;
+
+  /** Load the small Gemma word checker (133 MB, on first use only). Never throws: OCR works without it. */
+  async ensureGemma(): Promise<any> {
+    if (this.gemma || this.gemmaErr) return this.gemma;
+    try {
+      const ort = require("onnxruntime-react-native");
+      const asset = Asset.fromModule(require("../../assets/models/gemma_small.onnx"));
+      await asset.downloadAsync();
+      const sess = await ort.InferenceSession.create(asset.localUri!);
+      const tok = require("../../assets/models/gemma_small_tokenizer.json");
+      this.gemma = new LaoGemmaSmall(ort, sess, tok, laoLexiconData.w || [],
+        { yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
+    } catch (e: any) {
+      this.gemmaErr = String(e?.message || e);
+      console.warn("Gemma word checker not loaded:", e);
+    }
+    return this.gemma;
+  }
 
   async init(): Promise<void> {
     if (this.ready) return;
@@ -440,13 +489,16 @@ class MobileLaoOcrEngine {
 
         const idx = y * dstW + x;
         if (mode === "det") {
-          out[idx] = (r - mean[0]) / std[0];
+          // BGR channel order, as the PaddleOCR detector, the Python runtime and the Chrome extension use
+          out[idx] = (b - mean[0]) / std[0];
           out[plane + idx] = (g - mean[1]) / std[1];
-          out[2 * plane + idx] = (b - mean[2]) / std[2];
+          out[2 * plane + idx] = (r - mean[2]) / std[2];
         } else {
-          out[idx] = (r - 0.5) / 0.5;
-          out[plane + idx] = (g - 0.5) / 0.5;
-          out[2 * plane + idx] = (b - 0.5) / 0.5;
+          // recognizer was trained on GREY lines replicated to 3 channels (lao_ocr/core.py preprocess)
+          const v = (0.299 * r + 0.587 * g + 0.114 * b - 0.5) / 0.5;
+          out[idx] = v;
+          out[plane + idx] = v;
+          out[2 * plane + idx] = v;
         }
       }
     }
@@ -504,9 +556,10 @@ class MobileLaoOcrEngine {
         const b = (data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11) / 255;
 
         const idx = y * dstW + x;
-        out[idx] = (r - 0.5) / 0.5;
-        out[plane + idx] = (g - 0.5) / 0.5;
-        out[2 * plane + idx] = (b - 0.5) / 0.5;
+        const v = (0.299 * r + 0.587 * g + 0.114 * b - 0.5) / 0.5;  // grey, same as training
+        out[idx] = v;
+        out[plane + idx] = v;
+        out[2 * plane + idx] = v;
       }
     }
     return out;
@@ -530,7 +583,7 @@ class MobileLaoOcrEngine {
 
     const visited = new Uint8Array(mapH * mapW);
     const thresh = 0.25;
-    const lines: DetectedLine[] = [];
+    let lines: DetectedLine[] = [];
     const stack = new Int32Array(mapH * mapW);
     const compPts = new Int32Array(mapH * mapW);
 
@@ -627,6 +680,7 @@ class MobileLaoOcrEngine {
             Math.min(img.width, Math.ceil((maxX + 1) * sx + padX)),
             Math.min(img.height, Math.ceil((maxY + 1) * sy + padBotBox))
           ],
+          core: [minX * sx, minY * sy, (maxX + 1) * sx, (maxY + 1) * sy],
           colTop,
           colBot
         });
@@ -634,6 +688,7 @@ class MobileLaoOcrEngine {
     }
 
     if (!lines.length) return [{ box: [0, 0, img.width, img.height] }];
+    lines = this.dropFaintLines(img, this.mergeOrphanMarks(lines));
     // Sort top-to-bottom, tilt-aware row grouping (compare with rightmost box in row)
     lines.sort((a, b) => (a.box[1] + a.box[3]) / 2 - (b.box[1] + b.box[3]) / 2);
     const rows: DetectedLine[][] = [];
@@ -653,11 +708,147 @@ class MobileLaoOcrEngine {
       if (!placed) rows.push([ln]);
     }
     const ordered: DetectedLine[] = [];
-    for (const r of rows) {
+    rows.forEach((r, ri) => {
       r.sort((a, b) => a.box[0] - b.box[0]);
+      for (const ln of r) ln.row = ri;
       ordered.push(...r);
-    }
+    });
     return ordered;
+  }
+
+  /**
+   * Lao/Thai safety net (same rule as the web app and the Chrome extension): a box much shorter than a
+   * text line sitting just ABOVE a line (top vowels / tone marks split off) or just BELOW it (ຸ ູ ຼ) is
+   * merged into that line instead of being read as its own junk row ("ນ ນ ມມ", "R", "0").
+   * Line height = 75th percentile of core heights; skipped when small pieces are the majority.
+   */
+  private mergeOrphanMarks(lines: DetectedLine[]): DetectedLine[] {
+    if (lines.length < 3) return lines;
+    const core = (l: DetectedLine) => l.core || l.box;
+    const hs = lines.map((l) => core(l)[3] - core(l)[1]);
+    const med = [...hs].sort((a, b) => a - b)[Math.floor(hs.length * 0.75)];
+    const small = lines.filter((_, i) => hs[i] < 0.62 * med);
+    if (!small.length || small.length >= 0.5 * lines.length) return lines;
+    const big = lines.filter((_, i) => hs[i] >= 0.62 * med);
+    const kept: DetectedLine[] = [];
+    for (const m of small) {
+      const mc = core(m);
+      const mw = Math.max(1, mc[2] - mc[0]);
+      let best: DetectedLine | null = null, bestScore = Infinity, bestSide = "";
+      for (const L of big) {
+        const lc = core(L);
+        if (Math.min(mc[2], lc[2]) - Math.max(mc[0], lc[0]) < 0.5 * mw) continue;
+        const lh = lc[3] - lc[1];
+        let gap: number, side: string;
+        if (mc[3] <= lc[1] + 0.35 * lh) { gap = lc[1] - mc[3]; side = "top"; }
+        else if (mc[1] >= lc[3] - 0.35 * lh) { gap = mc[1] - lc[3]; side = "bot"; }
+        else { gap = 0; side = "in"; }
+        const grown = side === "top" ? lc[3] - mc[1] : mc[3] - lc[1];
+        if (gap > 0.6 * med || grown > 1.6 * lh) continue;
+        const score = Math.max(0, gap) + (side === "bot" ? 0.15 * med : 0);
+        if (score < bestScore) { best = L; bestScore = score; bestSide = side; }
+      }
+      if (!best) { kept.push(m); continue; }
+      const bc = core(best);
+      const mbox = m.box;
+      if (bestSide === "top") best.box[1] = Math.min(best.box[1], mbox[1]);
+      if (bestSide === "bot") best.box[3] = Math.max(best.box[3], mbox[3]);
+      best.box[0] = Math.min(best.box[0], mbox[0]);
+      best.box[2] = Math.max(best.box[2], mbox[2]);
+      if (best.core) {
+        best.core = [Math.min(bc[0], mc[0]), Math.min(bc[1], bestSide === "top" ? mc[1] : bc[1]),
+                     Math.max(bc[2], mc[2]), Math.max(bc[3], bestSide === "bot" ? mc[3] : bc[3])];
+      }
+      // the dewarp profile would crop the marks off again: fall back to the plain (straight) box
+      best.colTop = undefined;
+      best.colBot = undefined;
+    }
+    return [...big, ...kept];
+  }
+
+  /**
+   * Drop show-through from the back of a thin page / scan ghosts (ink far fainter than the page's real
+   * text) and boxes far shorter than a line (dotted leaders, underlines). Same rule as the web app.
+   */
+  private dropFaintLines(img: RawRGBA, lines: DetectedLine[]): DetectedLine[] {
+    if (lines.length < 3) return lines;
+    const core = (l: DetectedLine) => l.core || l.box;
+    const hs = lines.map((l) => core(l)[3] - core(l)[1]).sort((a, b) => a - b);
+    const medH = hs[Math.floor(hs.length / 2)];
+    let work = lines.filter((l) => core(l)[3] - core(l)[1] >= 0.45 * medH);
+    if (work.length < 2) work = lines;
+    const { width: W, height: H, data } = img;
+    const con = work.map((l) => {
+      const c = core(l);
+      const x1 = Math.max(0, Math.floor(c[0])), x2 = Math.min(W, Math.ceil(c[2]));
+      const y1 = Math.max(0, Math.floor(c[1])), y2 = Math.min(H, Math.ceil(c[3]));
+      const hist = new Uint32Array(256);
+      let n = 0;
+      for (let y = y1; y < y2; y++) {
+        for (let x = x1; x < x2; x++) {
+          const q = (y * W + x) * 4;
+          hist[(0.299 * data[q] + 0.587 * data[q + 1] + 0.114 * data[q + 2]) | 0]++;
+          n++;
+        }
+      }
+      if (n < 16) return 255;
+      const pct = (f: number) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= f * n) return v; } return 255; };
+      if (pct(0.5) < 110) return 255;
+      return pct(0.9) - pct(0.03);
+    });
+    const ref = [...con].sort((a, b) => a - b)[Math.floor(con.length * 0.75)];
+    if (ref < 60) return work;
+    const keep = work.filter((_, i) => con[i] >= 0.33 * ref);
+    return keep.length ? keep : work;
+  }
+
+  /** Join the cells of one row; dotted leaders ("title ....... 278") become one uniform leader. */
+  private joinRowCells(texts: string[], gaps: number[], lh: number): string {
+    const LEADER = " .......... ";
+    const DIGIT = /^[0-9\u0ED0-\u0ED9\u0E50-\u0E59]/;
+    const mid = /\s*(?:[.·_]{3,}|…{2,}|[.…]{3,})[.…·_\s]*(?=[0-9\u0ED0-\u0ED9\u0E50-\u0E59])/g;
+    let out = "";
+    texts.forEach((raw, k) => {
+      const t = raw.replace(mid, LEADER);
+      if (k === 0) { out = t; return; }
+      const wide = gaps[k - 1] > 2.5 * lh;
+      const endsLeader = /\s*[.…·_]{2,}[.…·_\s]*$/.test(out);
+      const endsDot = /[.…]\s*$/.test(out);
+      if (DIGIT.test(t) && (endsLeader || (wide && endsDot))) out = out.replace(/[\s.…·_]+$/, "") + LEADER + t;
+      else out += (wide ? "      " : "   ") + t;
+    });
+    return out;
+  }
+
+  /** Plain text of one page: cells of a row on one line, page indentation kept, blank line only at a
+   *  real vertical gap (same rules as the web app / Chrome extension paragraph mode). */
+  private formatPagePlain(items: { box: [number, number, number, number]; core?: [number, number, number, number]; text: string; row?: number }[]): string {
+    if (!items.length) return "";
+    const core = (it: { box: [number, number, number, number]; core?: [number, number, number, number] }) => it.core || it.box;
+    const hs = items.map((it) => core(it)[3] - core(it)[1]).sort((a, b) => a - b);
+    const lh = Math.max(8, hs[Math.floor(hs.length / 2)] || 16);
+    const byRow = new Map<number, typeof items>();
+    items.forEach((it, i) => {
+      const r = it.row ?? i;
+      if (!byRow.has(r)) byRow.set(r, []);
+      byRow.get(r)!.push(it);
+    });
+    const rows = [...byRow.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1].sort((a, b) => core(a)[0] - core(b)[0]));
+    const lefts = rows.map((r) => core(r[0])[0]).sort((a, b) => a - b);
+    const bodyLeft = lefts[Math.floor(lefts.length * 0.1)] || 0;
+    const out: string[] = [];
+    let prevY2: number | null = null;
+    for (const r of rows) {
+      const y1 = Math.min(...r.map((x) => core(x)[1]));
+      const y2 = Math.max(...r.map((x) => core(x)[3]));
+      const gaps = r.slice(1).map((x, k) => core(x)[0] - core(r[k])[2]);
+      const txt = this.joinRowCells(r.map((x) => x.text), gaps, lh);
+      const indent = Math.min(12, Math.max(0, Math.round((core(r[0])[0] - bodyLeft) / (lh * 1.6))) * 2);
+      if (prevY2 !== null && y1 - prevY2 > lh * 1.6 && out.length && out[out.length - 1] !== "") out.push("");
+      out.push(" ".repeat(indent) + txt);
+      prevY2 = y2;
+    }
+    return out.join("\n").replace(/^\n+|\s+$/g, "");
   }
 
   /** Recognize a single (possibly tilted/wavy) text line with Lao or Thai SVTR ONNX model */
@@ -669,19 +860,53 @@ class MobileLaoOcrEngine {
       ? Math.max(8, line.colBot[Math.floor(line.colBot.length / 2)] - line.colTop[Math.floor(line.colTop.length / 2)])
       : Math.max(1, y2 - y1);
     const dstH = 48;
-    const dstW = Math.max(16, Math.min(1280, Math.round((sw * dstH) / sh)));
-
-    const nchw = this.cropDewarpToNCHW(img, line, dstW, dstH);
     const useThai = mode === "thai";
     const sess = useThai ? this.thaiRecSession : this.recSession;
     const chars = useThai ? this.thaiChars : this.chars;
-
     const inputName = sess.inputNames[0];
-    const outMap = await sess.run({ [inputName]: new ort.Tensor("float32", nchw, [1, 3, dstH, dstW]) });
-    const logitsTensor = outMap[sess.outputNames[0]];
-    const probs = logitsTensor.data as Float32Array;
-    const T = logitsTensor.dims[1];
-    const C = logitsTensor.dims[2];
+
+    // One read at a given horizontal stretch. Width limit 4096 like Python (was 1280: long lines got squashed).
+    const readAt = async (xScale: number) => {
+      const w = Math.max(16, Math.min(4096, Math.round(((sw * dstH) / sh) * xScale / 8) * 8));
+      const nchw = this.cropDewarpToNCHW(img, line, w, dstH);
+      const om = await sess.run({ [inputName]: new ort.Tensor("float32", nchw, [1, 3, dstH, w]) });
+      const lt = om[sess.outputNames[0]];
+      const pr = lt.data as Float32Array;
+      const tT = lt.dims[1];
+      const tC = lt.dims[2];
+      // mean probability of the greedily emitted characters (softmax applied if the model returns logits)
+      let cs = 0, cn = 0, pv = -1;
+      for (let t = 0; t < tT; t++) {
+        const base = t * tC;
+        let bi = 0, bv = -1e9, sum = 0;
+        for (let c = 0; c < tC; c++) { const v = pr[base + c]; sum += v; if (v > bv) { bv = v; bi = c; } }
+        if (bi !== 0 && bi !== pv) {
+          let pc = bv;
+          if (!(bv >= 0 && bv <= 1.001 && sum > 0.95 && sum < 1.05)) {
+            let se = 0;
+            for (let c = 0; c < tC; c++) { const d = pr[base + c] - bv; if (d > -20) se += Math.exp(d); }
+            pc = se > 0 ? 1 / se : 1;
+          }
+          cs += pc; cn++;
+        }
+        pv = bi;
+      }
+      return { probs: pr, T: tT, C: tC, conf: cn ? cs / cn : 0 };
+    };
+
+    // Width test-time augmentation (same as lao_ocr/layout.py best_width_probs and the Chrome
+    // extension): crowded lines (receipts, condensed/decorative fonts) give CTC too few frames per
+    // letter, so tone marks, sub-vowels and repeated digits ("100,000") get dropped. An unsure line
+    // is re-read stretched 1.25x / 1.45x and the most confident reading wins.
+    // Eval (r18, greedy): receipts 9.9% -> 3.4% CER, 343 fonts 7.8% -> 1.8%, real PDFs unchanged.
+    let best = await readAt(1.0);
+    if (!useThai && best.conf < 0.97 && sh >= 8) {
+      for (const s of [1.25, 1.45]) {
+        const r = await readAt(s);
+        if (r.conf > best.conf) best = r;
+      }
+    }
+    const { probs, T, C } = best;
 
     let text = "";
     let prev = -1;
@@ -781,6 +1006,13 @@ class MobileLaoOcrEngine {
         if (mode === "lao") return (ch >= "\u0e00" && ch <= "\u0e7f") || /^[A-Za-z]$/.test(ch);
         return ch >= "\u0e00" && ch <= "\u0e7f";
       };
+      if (this.nb) {
+        const nb = beamDecodeNBest(sm, T, C, chars, this.charLM, blockThai, 6);
+        text = nb[0] || text;
+        const final = correctLaoLine(text.replace(/ໍ\u0eb2/g, "ຳ").trim());
+        this.nb.set(final, [final, ...nb.slice(1).map((x) => x.replace(/ໍ\u0eb2/g, "ຳ").trim())]);
+        return final;
+      }
       text = beamDecodeCTC(sm, T, C, chars, this.charLM, blockThai, 0.36, 0.72, 8);
     }
     const cleaned = text.replace(/ໍ\u0eb2/g, "ຳ").trim();
@@ -861,11 +1093,14 @@ class MobileLaoOcrEngine {
     uris: string[],
     rotations: number | number[] = 0,
     mode: OcrModelMode = "lao",
-    outputFormat: OutputFormatMode = "plain"
+    outputFormat: OutputFormatMode = "plain",
+    useGemma = false
   ): Promise<OcrResult> {
     const t0 = Date.now();
     await this.init();
     if (mode === "thai") await this.ensureThaiModel();
+    const withGemma = useGemma && mode !== "thai" && !!this.charLM && !!(await this.ensureGemma());
+    let gemmaChanges: number | null = withGemma ? 0 : null;
 
     const pages: string[] = [];
     let totalLines = 0;
@@ -877,12 +1112,13 @@ class MobileLaoOcrEngine {
       const deg = Array.isArray(rotations) ? (rotations[i] || 0) : rotations;
       const img = await this.decodeUriToRGBA(uris[i], deg);
       const detLines = await this.detectLines(img);
-      const items: { box: [number, number, number, number]; text: string }[] = [];
+      const items: { box: [number, number, number, number]; core?: [number, number, number, number]; text: string; row?: number }[] = [];
+      this.nb = withGemma ? new Map() : null;
 
       for (const ln of detLines) {
         const txt = await this.recognizeLine(img, ln, mode);
         if (txt && !/^[\.\-_=~*·•\s]+$/.test(txt)) {
-          items.push({ box: ln.box, text: txt });
+          items.push({ box: ln.box, core: ln.core, text: txt, row: ln.row });
           confSum += this.lastConf;
           confCnt++;
           for (const [w, pct] of Object.entries(this.lastLowConfWords)) {
@@ -892,11 +1128,26 @@ class MobileLaoOcrEngine {
           }
         }
       }
+      if (this.nb && items.length) {
+        try {
+          const nbm = this.nb;
+          const keys = [...new Set(items.map((it) => it.text))].filter((k) => nbm.has(k));
+          const res = await this.gemma.correct(keys.map((k) => nbm.get(k)));
+          const fix = new Map<string, string>();
+          keys.forEach((k, j) => { if (res.lines[j] !== k) fix.set(k, res.lines[j]); });
+          for (const it of items) { const f = fix.get(it.text); if (f) it.text = f; }
+          gemmaChanges = (gemmaChanges || 0) + res.changes.length;
+        } catch (e: any) {
+          console.warn("Gemma word checker failed:", e);
+          this.gemmaErr = String(e?.message || e);
+        }
+      }
+      this.nb = null;
       totalLines += items.length;
       const pageText =
         outputFormat === "markdown"
           ? this.formatPageMarkdown(items)
-          : items.map((x) => x.text).join("\n");
+          : this.formatPagePlain(items);
       const pageHeader =
         outputFormat === "markdown"
           ? `# ໜ້າ ${i + 1}/${uris.length}\n\n${pageText}`
@@ -909,7 +1160,8 @@ class MobileLaoOcrEngine {
       lineCount: totalLines,
       ms: Date.now() - t0,
       avgConf: confCnt > 0 ? Math.round((confSum / confCnt) * 1000) / 10 : 0,
-      lowConfWords
+      lowConfWords,
+      gemmaChanges
     };
   }
 }

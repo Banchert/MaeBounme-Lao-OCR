@@ -16,7 +16,10 @@ import re
 import unicodedata
 from pathlib import Path
 
-import torch
+try:
+    import torch
+except ImportError:          # the small ONNX checker needs no PyTorch
+    torch = None
 
 from .llm_data import LAO_RUN, SYSTEM, Gen
 
@@ -119,17 +122,21 @@ class Corrector:
         return out
 
     # ------------------------------------------------------------------ ask the model
-    def _prompts(self, ocr, slots):
+    @staticmethod
+    def _user(ocr, slots):
         text, pos, lists = [], 0, []
         for n, (a, b, _, cands) in enumerate(slots, 1):
             text += [ocr[pos:a], f'[{n}]']; pos = b
             lists.append(f'[{n}] ' + ' | '.join(cands))
         text.append(ocr[pos:])
-        user = 'ຂໍ້ຄວາມ: ' + ''.join(text) + '\n' + '\n'.join(lists)
+        return 'ຂໍ້ຄວາມ: ' + ''.join(text) + '\n' + '\n'.join(lists)
+
+    def _prompts(self, ocr, slots):
+        user = self._user(ocr, slots)
         return self.tok.apply_chat_template([{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': user}],
                                             tokenize=False, add_generation_prompt=True)
 
-    @torch.no_grad()
+    @(torch.no_grad() if torch else (lambda f: f))
     def _answer(self, prompts, bs=16):
         res = []
         for i in range(0, len(prompts), bs):
@@ -182,3 +189,32 @@ class Corrector:
                 s = s[:a] + w + s[b:]
             out[li] = s
         return out
+
+
+class SmallCorrector(Corrector):
+    """Same slots / gate, answered by the Gemma 3 270M student exported to ONNX (lao_ocr/llm_export.py):
+    CPU only, 133 MB, identical to the Chrome extension and the mobile app (lao_gemma_small.js)."""
+
+    def __init__(self, model_dir=None, gate=None, threads=4):
+        from .llm_export import SmallOnnx, SmallTok, find_small
+        d = Path(model_dir) if model_dir else find_small()
+        self.gen = Gen(0)
+        self.sm = SmallOnnx(d / 'model.onnx', threads=threads, tok=SmallTok(d / 'tokenizer.json'))
+        self.gate = gate or self.sm.tok.gate
+
+    def _prompts(self, ocr, slots):
+        return self._user(ocr, slots)
+
+    def _answer(self, prompts, bs=0):
+        res = []
+        for user in prompts:
+            ids, lps = self.sm.answer(user)
+            text, spans = '', []
+            for j in range(len(ids)):
+                nxt = self.sm.tok.decode(ids[:j + 1]); spans.append((len(text), len(nxt), lps[j])); text = nxt
+            ans = {}
+            for m in ANS.finditer(text):
+                p = math.exp(sum(l for s, e, l in spans if e > m.start() and s < m.end()))
+                ans[int(m.group(1))] = (m.group(2).strip(), p)
+            res.append(ans)
+        return res

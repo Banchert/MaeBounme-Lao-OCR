@@ -8,7 +8,8 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "build:android": "eas build --platform android --profile preview",
-    "build:ios": "eas build --platform ios --profile production"
+    "build:ios": "eas build --platform ios --profile production",
+    "postinstall": "node scripts/join-gemma-model.js"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "1.23.1",

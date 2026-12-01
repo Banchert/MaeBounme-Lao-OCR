@@ -8,6 +8,7 @@ import {
   Modal,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -20,8 +21,16 @@ import * as FileSystem from "expo-file-system";
 import * as Sharing from "expo-sharing";
 import { TRANSLATIONS, UiLang } from "../i18n/translations";
 import { exportDocx, exportMarkdown, exportTxt } from "../services/exporter";
-import { findSuspectLaoWords, suggestLaoWords } from "../services/ocrEngine";
+import {
+  findSuspectLaoWords,
+  findSyllableSuspects,
+  suggestLaoWords,
+  SYLLABLE_COLORS,
+  SYLLABLE_LABELS,
+  SyllableSpan
+} from "../services/ocrEngine";
 import { DONATE_INFO } from "../services/monetization";
+import { TOP_INSET } from "./HomeScreen";
 
 interface Props {
   uiLang: UiLang;
@@ -43,14 +52,6 @@ interface CatStyle {
 }
 
 const FEEDBACK_KEY = "@maebounmee_feedback_v1";
-const ISSUE_TAGS = [
-  "สระบน/วรรณยุกต์หาย",
-  "สระล่าง (ຸ/ູ/ຼ) หาย",
-  "ຂ / ຊ สลับกัน",
-  "กระดาษเอียง/พับ/คลื่น",
-  "คำศัพท์/การสะกดผิด",
-  "อื่นๆ"
-];
 
 const FONT_OPTIONS: { label: string; value: string | undefined }[] = [
   { label: "Phetsarath OT", value: "PhetsarathOT" },
@@ -71,6 +72,8 @@ export default function ResultScreen({
   onBack
 }: Props) {
   const t = TRANSLATIONS[uiLang];
+  const ISSUE_TAGS = [t.fbTag1, t.fbTag2, t.fbTag3, t.fbTag4, t.fbTag5, t.fbTag6];
+  const [styleOpen, setStyleOpen] = useState(false);
   const [text, setText] = useState(initialText);
   const [viewTab, setViewTab] = useState<ViewTab>(images.length > 0 ? "split" : "ocr");
   const [pageIdx, setPageIdx] = useState(0);
@@ -92,6 +95,8 @@ export default function ResultScreen({
   // Keyboard-style word suggestion state
   const [cursorWord, setCursorWord] = useState<{ word: string; start: number; end: number } | null>(null);
   const [selectedSuspect, setSelectedSuspect] = useState<string | null>(null);
+  // a highlighted span from the Lao syllable checker (impossible marks / misspelling / cut word / unknown)
+  const [selectedSpan, setSelectedSpan] = useState<SyllableSpan | null>(null);
 
   const startEditing = () => {
     setIsEditing(true);
@@ -125,12 +130,16 @@ export default function ResultScreen({
   };
 
   const suspects = useMemo(() => findSuspectLaoWords(text, 12), [text]);
+  const sylSpans = useMemo(() => findSyllableSuspects(text, true), [text]);
+  const sylLabels = SYLLABLE_LABELS[uiLang] || SYLLABLE_LABELS.lo;
+  const sylChecks = useMemo(() => sylSpans.filter((s) => s.kind !== "unknown"), [sylSpans]);
   const suspectSet = useMemo(() => new Set(suspects.map((s) => s.word)), [suspects]);
 
   // Split text into display tokens preserving whitespace/newlines while tagging numbers, English,
   // and low-confidence / suspect words (for orange underline highlighting!)
   const tokens = useMemo(() => {
     const out: { text: string; cat: CatKey; lowConfPct: number | null; isSuspect: boolean }[] = [];
+    const raw = out;
     const re = /(\s+)|([0-9໐-໙๐-๙]+(?:[.,:/\-][0-9໐-໙๐-๙]+)*)|([A-Za-z]+(?:['’\-][A-Za-z]+)*)|([^\s0-9໐-໙๐-๙A-Za-z]+)/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
@@ -157,8 +166,25 @@ export default function ResultScreen({
         }
       }
     }
-    return out;
-  }, [text, lowConfWords, suspectSet]);
+    // split tokens at the checker's span boundaries and tag each piece with its span index (-1 = none)
+    const hlAt = new Int32Array(text.length).fill(-1);
+    sylSpans.forEach((sp, k) => {
+      for (let i = sp.start; i < sp.end && i < text.length; i++) hlAt[i] = k;
+    });
+    const res: { text: string; cat: CatKey; lowConfPct: number | null; isSuspect: boolean; hl: number }[] = [];
+    let off = 0;
+    for (const tk of raw) {
+      let i = 0;
+      while (i < tk.text.length) {
+        let j = i + 1;
+        while (j < tk.text.length && hlAt[off + j] === hlAt[off + i]) j++;
+        res.push({ ...tk, text: tk.text.slice(i, j), hl: hlAt[off + i] });
+        i = j;
+      }
+      off += tk.text.length;
+    }
+    return res;
+  }, [text, lowConfWords, suspectSet, sylSpans]);
 
   const lowConfList = useMemo(() => {
     const merged: { word: string; confPct: number | null }[] = [];
@@ -178,12 +204,17 @@ export default function ResultScreen({
     return merged.sort((a, b) => (a.confPct ?? 78) - (b.confPct ?? 78));
   }, [text, lowConfWords, suspects]);
 
-  const activeWord = cursorWord?.word || selectedSuspect || (lowConfList[0]?.word ?? "");
+  const activeSpan: SyllableSpan | null = selectedSpan || (!cursorWord && !selectedSuspect ? sylChecks[0] || null : null);
+  const activeWord = activeSpan
+    ? text.slice(activeSpan.start, activeSpan.end)
+    : cursorWord?.word || selectedSuspect || (lowConfList[0]?.word ?? "");
   const activeConfPct = activeWord ? (lowConfWords[activeWord] ?? null) : null;
   const activeSuggestions = useMemo(() => {
     if (!activeWord) return [];
-    return suggestLaoWords(activeWord, 6);
-  }, [activeWord]);
+    const merged = activeSpan ? [...activeSpan.suggestions] : [];
+    for (const w of suggestLaoWords(activeWord, 6)) if (!merged.includes(w)) merged.push(w);
+    return merged.slice(0, 6);
+  }, [activeWord, activeSpan]);
 
   const handleSelectionChange = (e: any) => {
     const pos: number = e?.nativeEvent?.selection?.start ?? 0;
@@ -195,12 +226,18 @@ export default function ResultScreen({
     if (w.length >= 2 && w.length <= 14) {
       setCursorWord({ word: w, start: s, end: en });
       setSelectedSuspect(null);
+      setSelectedSpan(null);
     } else {
       setCursorWord(null);
     }
   };
 
   const applySuggestion = (replacement: string) => {
+    if (activeSpan && text.slice(activeSpan.start, activeSpan.end) === activeWord) {
+      setText(text.slice(0, activeSpan.start) + replacement + text.slice(activeSpan.end));
+      setSelectedSpan(null);
+      return;
+    }
     if (cursorWord && text.slice(cursorWord.start, cursorWord.end) === cursorWord.word) {
       const next = text.slice(0, cursorWord.start) + replacement + text.slice(cursorWord.end);
       setText(next);
@@ -221,7 +258,7 @@ export default function ResultScreen({
   const saveFeedbackOffline = async (): Promise<any> => {
     const entry = {
       ts: new Date().toISOString(),
-      issues: fbTags.length ? fbTags : ["อื่นๆ"],
+      issues: fbTags.length ? fbTags : [t.fbTag6],
       note: fbNote.trim(),
       avgConf,
       lineCount,
@@ -233,7 +270,7 @@ export default function ResultScreen({
     list.push(entry);
     await AsyncStorage.setItem(FEEDBACK_KEY, JSON.stringify(list));
     setFbCount(list.length);
-    Alert.alert(t.feedbackSavedOk, `รวมบันทึกไว้ในเครื่อง ${list.length} รายการ`);
+    Alert.alert(t.feedbackSavedOk, `${t.fbSavedCount}: ${list.length}`);
     return entry;
   };
 
@@ -245,7 +282,7 @@ export default function ResultScreen({
       `AI Conf: ${avgConf}% | ${lineCount} แถว\n` +
       (entry.note ? `หมายเหตุ: ${entry.note}\n` : "") +
       `ข้อความบางส่วน:\n${text.slice(0, 260)}`;
-    Linking.openURL(`${DONATE_INFO.WHATSAPP_URL}?text=${encodeURIComponent(msg)}`);
+    Linking.openURL(`${DONATE_INFO.WHATSAPP_BASE}?text=${encodeURIComponent(msg)}`);
   };
 
   const exportFeedbackJson = async () => {
@@ -253,6 +290,12 @@ export default function ResultScreen({
     const uri = `${FileSystem.cacheDirectory}maebounmee_feedback_${Date.now()}.json`;
     await FileSystem.writeAsStringAsync(uri, raw, { encoding: FileSystem.EncodingType.UTF8 });
     await Sharing.shareAsync(uri, { mimeType: "application/json" });
+  };
+
+  const onShare = async () => {
+    try {
+      await Share.share({ message: text });
+    } catch {}
   };
 
   const onCopy = async () => {
@@ -334,9 +377,6 @@ export default function ResultScreen({
           <TouchableOpacity style={styles.fontBtn} onPress={() => setFontSize((s) => Math.min(28, s + 2))}>
             <Text style={styles.fontBtnTxt}>A+</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={[styles.fontBtn, { backgroundColor: "#f59e0b" }]} onPress={() => setFbOpen(true)}>
-            <Text style={styles.fontBtnTxt}>🐛{fbCount > 0 ? ` ${fbCount}` : ""}</Text>
-          </TouchableOpacity>
         </View>
       </View>
 
@@ -366,10 +406,11 @@ export default function ResultScreen({
       <View style={styles.perfRow}>
         <Text style={styles.perfPill}>⚡ {sec.toFixed(2)}s</Text>
         <Text style={styles.perfPill}>🎯 AI {avgConf}%</Text>
-        <Text style={styles.perfPill}>📄 {lineCount} แถว</Text>
+        <Text style={styles.perfPill}>📄 {lineCount} {t.linesUnit}</Text>
         <Text style={[styles.perfPill, lowConfList.length > 0 && { color: "#c2410c" }]}>
-          {lowConfList.length > 0 ? `⚠️ ${lowConfList.length} คำไม่มั่นใจ` : "✅ มั่นใจสูง"}
+          {lowConfList.length > 0 ? `⚠️ ${lowConfList.length} ${t.lowConfCount}` : t.allConfident}
         </Text>
+        {sylChecks.length > 0 && <Text style={[styles.perfPill, { color: "#b91c1c" }]}>🔍 {sylChecks.length}</Text>}
       </View>
 
       {(viewTab === "split" || viewTab === "orig") && renderOriginalPane(viewTab === "orig")}
@@ -384,7 +425,7 @@ export default function ResultScreen({
                 onPress={isEditing ? stopEditing : startEditing}
               >
                 <Text style={[styles.editToggleTxt, isEditing && styles.editToggleTxtActive]}>
-                  {isEditing ? "✅ เสร็จสิ้น" : "✏️ แก้ไข"}
+                  {isEditing ? t.doneBtn : t.editBtn}
                 </Text>
               </TouchableOpacity>
               {!isEditing && (
@@ -393,10 +434,22 @@ export default function ResultScreen({
                   onPress={() => setColorMode((v) => !v)}
                 >
                   <Text style={[styles.modePillTxt, colorMode && styles.modePillTxtActive]}>
-                    {colorMode ? "🎨 สีเปิด" : "🎨 สีปิด"}
+                    {colorMode ? t.colorOn : t.colorOff}
                   </Text>
                 </TouchableOpacity>
               )}
+              <TouchableOpacity
+                style={[styles.modePill, styleOpen && styles.modePillActive, { marginLeft: "auto" }]}
+                onPress={() => setStyleOpen((v) => !v)}
+              >
+                <Text style={[styles.modePillTxt, styleOpen && styles.modePillTxtActive]}>
+                  {t.styleBtn} {styleOpen ? "▴" : "▾"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+            {styleOpen && (
+            <>
+            <View style={styles.styleTopRow}>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 5 }}>
                 {FONT_OPTIONS.map((f, idx) => (
                   <TouchableOpacity
@@ -412,7 +465,7 @@ export default function ResultScreen({
             <View style={styles.catRow}>
               {(
                 [
-                  ["main", "ลาว/ไทย", "#0f172a"],
+                  ["main", "ລາວ/ไทย", "#0f172a"],
                   ["num", "123", "#c2410c"],
                   ["en", "ABC", "#1d4ed8"]
                 ] as [CatKey, string, string][]
@@ -434,15 +487,19 @@ export default function ResultScreen({
                 </View>
               ))}
             </View>
+            </>
+            )}
           </View>
 
           {/* Confidence Alert + Predictive Word Suggestion Bar */}
-          {(activeSuggestions.length > 0 || lowConfList.length > 0) && (
+          {(activeSuggestions.length > 0 || lowConfList.length > 0 || sylChecks.length > 0) && (
             <View style={styles.suggestBar}>
               <Text style={styles.suggestTitle}>
-                {activeWord
+                {activeSpan
+                  ? `🔍 ${sylLabels[activeSpan.kind]} 「${activeWord}」`
+                  : activeWord
                   ? activeConfPct !== null
-                    ? `⚠️ ไม่มั่นใจ 「${activeWord}」 (มั่นใจ ${activeConfPct}% • เสี่ยงผิด ${100 - activeConfPct}%)`
+                    ? `${t.unsureWord} 「${activeWord}」 (${t.confWord} ${activeConfPct}% • ${t.riskWord} ${100 - activeConfPct}%)`
                     : `${t.suggestBar} 「${activeWord}」`
                   : t.suggestBar}
               </Text>
@@ -452,12 +509,32 @@ export default function ResultScreen({
                     <Text style={[styles.sugChipTxt, { fontFamily: activeFont }]}>{s}</Text>
                   </TouchableOpacity>
                 ))}
+                {sylChecks.slice(0, 8).map((sp) => {
+                  const col = SYLLABLE_COLORS[sp.kind];
+                  const on = !!activeSpan && activeSpan.start === sp.start && activeSpan.end === sp.end;
+                  return (
+                    <TouchableOpacity
+                      key={`syl-${sp.start}`}
+                      style={[styles.suspectChip, { backgroundColor: col.bg, borderColor: col.line }, on && { borderWidth: 2 }]}
+                      onPress={() => {
+                        setCursorWord(null);
+                        setSelectedSuspect(null);
+                        setSelectedSpan(sp);
+                      }}
+                    >
+                      <Text style={[styles.suspectChipTxt, { color: col.line, fontFamily: activeFont }]}>
+                        🔍 {text.slice(sp.start, sp.end)}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
                 {lowConfList.slice(0, 8).map((item) => (
                   <TouchableOpacity
                     key={item.word}
                     style={[styles.suspectChip, activeWord === item.word && styles.suspectChipActive]}
                     onPress={() => {
                       setCursorWord(null);
+                      setSelectedSpan(null);
                       setSelectedSuspect(item.word);
                     }}
                   >
@@ -489,14 +566,23 @@ export default function ResultScreen({
                         ? "#1d4ed8"
                         : "#0f172a"
                     : "#0f172a";
-                  const isFlagged = tk.isSuspect;
+                  const sp = tk.hl >= 0 ? sylSpans[tk.hl] : null;
+                  const sylCol = sp ? SYLLABLE_COLORS[sp.kind] : null;
+                  const isFlagged = tk.isSuspect || !!sp;
                   return (
                     <Text
                       key={i}
                       onPress={
-                        isFlagged
+                        sp
                           ? () => {
                               setCursorWord(null);
+                              setSelectedSuspect(null);
+                              setSelectedSpan(sp);
+                            }
+                          : isFlagged
+                          ? () => {
+                              setCursorWord(null);
+                              setSelectedSpan(null);
                               setSelectedSuspect(tk.text.trim());
                             }
                           : undefined
@@ -506,8 +592,8 @@ export default function ResultScreen({
                         fontWeight: st.bold ? "700" : "400",
                         fontStyle: st.italic ? "italic" : "normal",
                         textDecorationLine: isFlagged ? "underline" : "none",
-                        textDecorationColor: isFlagged ? "#f97316" : undefined,
-                        backgroundColor: isFlagged ? "#fff7ed" : "transparent"
+                        textDecorationColor: sylCol ? sylCol.line : isFlagged ? "#f97316" : undefined,
+                        backgroundColor: sylCol ? sylCol.bg : isFlagged ? "#fff7ed" : "transparent"
                       }}
                     >
                       {tk.text}
@@ -545,8 +631,11 @@ export default function ResultScreen({
           <TouchableOpacity style={[styles.btn, styles.green, { flex: 2 }]} onPress={onCopy}>
             <Text style={styles.btnText}>{copied ? t.copied : t.copyBtn}</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={[styles.btn, styles.amber, { flex: 1 }]} onPress={() => setFbOpen(true)}>
-            <Text style={styles.btnTextDark}>{t.feedbackBtn}</Text>
+          <TouchableOpacity style={[styles.btn, styles.blue, { flex: 1 }]} onPress={onShare}>
+            <Text style={styles.btnText}>{t.shareBtn}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.btn, styles.amber, { flex: 0.8 }]} onPress={() => setFbOpen(true)}>
+            <Text style={styles.btnTextDark} numberOfLines={1}>🐛{fbCount > 0 ? ` ${fbCount}` : ""}</Text>
           </TouchableOpacity>
         </View>
         <View style={styles.row}>
@@ -586,7 +675,7 @@ export default function ResultScreen({
             </View>
             <TextInput
               style={styles.fbInput}
-              placeholder="พิมพ์คำที่อ่านผิด หรือรายละเอียดเพิ่มเติม..."
+              placeholder={t.fbPlaceholder}
               multiline
               value={fbNote}
               onChangeText={setFbNote}
@@ -616,7 +705,7 @@ export default function ResultScreen({
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: "#f8fafc" },
-  header: { backgroundColor: "#1e3a8a", padding: 12, paddingTop: 46, flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 },
+  header: { backgroundColor: "#1e3a8a", padding: 12, paddingTop: TOP_INSET + 4, flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 },
   back: { color: "#bfdbfe", fontSize: 13.5, fontWeight: "700" },
   title: { flex: 1, color: "#fff", fontSize: 13.5, fontWeight: "700", textAlign: "center" },
   fontRow: { flexDirection: "row", gap: 4 },
@@ -664,7 +753,7 @@ const styles = StyleSheet.create({
   suspectChipTxt: { color: "#92400e", fontSize: 11.5, fontWeight: "700" },
   richBox: { flex: 1, margin: 10, backgroundColor: "#fff", borderRadius: 10, borderWidth: 1, borderColor: "#93c5fd" },
   editor: { flex: 1, margin: 10, padding: 12, backgroundColor: "#fff", borderRadius: 10, borderWidth: 1, borderColor: "#cbd5e1", color: "#0f172a" },
-  actions: { padding: 10, paddingBottom: 24, gap: 8 },
+  actions: { padding: 10, paddingBottom: Platform.OS === "ios" ? 30 : 16, gap: 8, backgroundColor: "#fff", borderTopWidth: 1, borderColor: "#e2e8f0" },
   row: { flexDirection: "row", gap: 8 },
   btn: { padding: 11, borderRadius: 9, alignItems: "center" },
   green: { backgroundColor: "#059669" },

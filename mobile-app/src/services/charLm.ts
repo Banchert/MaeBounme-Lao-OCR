@@ -106,7 +106,19 @@ function lse10(a: number, b: number): number {
  * CTC Prefix Beam Search guided by CompactCharLM.
  * probs: flat Float32Array [T * C] softmax probabilities (index 0 = blank).
  */
-export function beamDecodeCTC(
+export function beamDecodeCTC(...args: Parameters<typeof beamSearch>): string {
+  return beamSearch(...args) as string;
+}
+
+/** n-best readings, best first: candidates for the Gemma word checker (laoGemmaSmall.js) */
+export function beamDecodeNBest(
+  probs: Float32Array, T: number, C: number, chars: string[], lm: CompactCharLM | null,
+  blockFn: ((c: number) => boolean) | null, n = 6
+): string[] {
+  return beamSearch(probs, T, C, chars, lm, blockFn, 0.36, 0.72, 8, 0.025, 0.98, n) as string[];
+}
+
+function beamSearch(
   probs: Float32Array,
   T: number,
   C: number,
@@ -117,8 +129,9 @@ export function beamDecodeCTC(
   beta = 0.72,
   beamWidth = 8,
   prune = 0.025,
-  blankSkip = 0.98
-): string {
+  blankSkip = 0.98,
+  nbest = 0
+): string | string[] {
   let beams = new Map<string, [number, number]>([["", [0.0, -1e9]]]);
   const lmScore = new Map<string, number>([["", 0.0]]);
 
@@ -201,6 +214,11 @@ export function beamDecodeCTC(
     beams = new Map(ranked.slice(0, beamWidth));
   }
 
+  if (nbest) {
+    return Array.from(beams.entries())
+      .map(([pref, [pb, pnb]]) => [pref, lse10(pb, pnb) + (lmScore.get(pref) || 0)] as [string, number])
+      .sort((a, b) => b[1] - a[1]).slice(0, nbest).map((x) => x[0]);
+  }
   let bestPref = "";
   let bestScore = -1e18;
   for (const [pref, [pb, pnb]] of beams) {

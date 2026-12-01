@@ -25,6 +25,9 @@ const pageSelect = $("pageSelect");
 const pageRangeInput = $("pageRangeInput");
 const scanNowBtn = $("scanNowBtn");
 const a4Toggle = $("a4Toggle");
+const gemmaToggle = $("gemmaToggle");
+chrome.storage.local.get(["mbm_gemma"]).then((d) => { if (d && d.mbm_gemma) gemmaToggle.checked = true; }).catch(() => {});
+gemmaToggle.addEventListener("change", () => chrome.storage.local.set({ mbm_gemma: gemmaToggle.checked }).catch(() => {}));
 const fontDecBtn = $("fontDecBtn");
 const fontIncBtn = $("fontIncBtn");
 const fontSizeVal = $("fontSizeVal");
@@ -574,6 +577,8 @@ async function runOnEntries(entries) {
   let lastDetected = "";
   const a4Mode = a4Toggle.checked;
   const layoutMode = layoutSelect.value;
+  ocr.useGemma = gemmaToggle.checked;
+  let gemmaFixed = null;
   scanNowBtn.disabled = true;
 
   for (let i = 0; i < toProcess.length; i++) {
@@ -596,6 +601,7 @@ async function runOnEntries(entries) {
       () => cancelRequested
     );
     lastPageResults.push({ items: res.items, pageW: res.pageW, pageNum: ent.pageNum });
+    if (res.gemmaChanges !== null && res.gemmaChanges !== undefined) gemmaFixed = (gemmaFixed || 0) + res.gemmaChanges;
     totalLines += res.lineCount;
     totalMs += res.ms;
     if (res.detectedLang) lastDetected = res.detectedLang;
@@ -622,7 +628,9 @@ async function runOnEntries(entries) {
   const autoTag = modelMode === "auto" && lastDetected
     ? ` • 🤖 ${lastDetected === "thai" ? "🇹🇭 ไทย" : "🇱🇦 ລາວ"}`
     : "";
-  metaInfo.textContent = t("doneMeta", toProcess.length, totalLines, finalText.length, totalMs) + autoTag;
+  const gemmaTag = gemmaFixed !== null ? ` • 🐣 Gemma: ${gemmaFixed}`
+    : (ocr.useGemma && ocr.gemmaErr ? " • 🐣 Gemma ✗" : "");
+  metaInfo.textContent = t("doneMeta", toProcess.length, totalLines, finalText.length, totalMs) + autoTag + gemmaTag;
   updateScanBtnLabel();
 
   // Update live Speed & AI Confidence metrics bar

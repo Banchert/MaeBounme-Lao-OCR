@@ -5,6 +5,11 @@
  */
 export const DONATE_INFO = {
   IS_FREE_OPEN_SOURCE: true,
+  // App Store rule 3.1.1 / 3.2.2: tips to a developer must go through Apple In-App Purchase, and bank-QR
+  // donations are a common rejection reason -> the donate button is hidden in the iOS build.
+  SHOW_DONATE_ON_IOS: false,
+  // base for building WhatsApp links with our own message (wa.me/<number>?text=<message>)
+  WHATSAPP_BASE: "https://wa.me/8562059592939",
   DEVELOPER_NAME: "ໂກ້ (MaeBounme)",
   FACEBOOK_NAME: "Chert Victor Sign",
   WHATSAPP_DISPLAY: "020 5959 2939",

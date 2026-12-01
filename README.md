@@ -28,26 +28,29 @@
 - **💡 Built-in Lao Lexicon & Word Suggestions** — Offline Lao vocabulary post-correction and tap-to-fix word suggestions.
 - **📑 Side-by-Side Comparison & Export** — Compare original document alongside OCR output, color-coded proofreading, 1-tap copy, and free `.txt` / `.md` / Word (`.docx`) export.
 - **🕊️ Free Forever** — Zero ads, zero subscriptions, zero page limits.
-- **🤖 Optional Gemma AI Word Checker (Web App, new)** — Switch *"ให้ Gemma ช่วยตรวจคำ"* on or off next to the Scan button. When on, a Lao-tuned Gemma model picks the right word among the OCR's own alternatives (it can never invent text) and only changes a word when it is ≥ 90% sure.
+- **🐣 Optional Gemma AI Word Checker (Web App, Chrome Extension, Android — new)** — An on/off choice next to the Scan button. When on, a Lao-tuned Gemma model picks the right word among the OCR's own alternatives (it can never invent text) and only changes a word when it is very sure. The small model (133 MB) runs offline on the device's CPU in all three apps; the web app can also use the large model on an NVIDIA GPU.
 
 ### 🆕 What's new (December 2026)
-- **Lao Round 20 recognizer** (web app, Chrome extension v1.6.0, `models/rec.onnx`): trained on full document pages with all 343 Lao fonts. Accuracy per character: Lao books 99.99% • government PDFs 99.94% • real documents 99.4% • special terms 99.0% • unseen fonts 95.2%.
+- **Lao Round 20 recognizer** (web app, Chrome extension v1.7.0, Android app v1.10.0, `models/rec.onnx`): trained on full document pages with all 343 Lao fonts. Accuracy per character: Lao books 99.99% • government PDFs 99.94% • real documents 99.4% • special terms 99.0% • unseen fonts 95.2%.
 - **Gemma word checker for the web app** (optional, off by default): `models/gemma-lao-corrector-lora/` is a LoRA adapter (48 MB) for [google/gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it) (Apache-2.0, ~10 GB, downloaded automatically on first use or placed in `models/gemma-4-E2B-it/`). Needs an NVIDIA GPU with ~10 GB free; the OCR works without it. Code: `webapp/lao_ocr/llm_correct.py`.
   - On held-out OCR errors it fixes ~40% of fixable words while changing only 0.6% of correct words. On already-clean documents the gain is small, so it is best for unusual fonts or blurry scans.
+- **Small Gemma word checker in every app** ("🐣 Gemma" switch, off by default): Gemma 3 270M distilled from the large checker, vocabulary cut to the 24,749 tokens Lao OCR needs, int8 ONNX (133 MB, `chrome-extension/models/lao_gemma_small/`, stored as 2 parts because of GitHub's 100 MB file limit). Runs fully offline on CPU: web app (`🐣 Gemma เล็ก`), Chrome extension (WASM, ~0.25 s per checked line) and the Android app. It changes a word only when ≥ 95% sure (held-out: 24–30% of fixable errors fixed, 0.7% of correct words changed), so on clean pages it usually changes nothing.
+  - Shared JS code: `chrome-extension/lao_gemma_small.js` (= `mobile-app/src/services/laoGemmaSmall.js`); Python: `webapp/lao_ocr/llm_correct.py` `SmallCorrector`, export script `webapp/lao_ocr/llm_export.py`.
+  - Building the Android app from source: `npm install` joins the model into `mobile-app/assets/models/gemma_small.onnx` (`scripts/join-gemma-model.js`).
 
 ---
 
 ## 📦 Downloads (Releases)
 
 Check the **[Releases](https://github.com/Banchert/MaeBounme-Lao-OCR/releases)** page to download ready-to-use packages:
-- **Android App (`.apk`)**: `MaeBounme-Lao-OCR-v1.8.0.apk` (Lao R18 All-343-Fonts + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + Confidence Underlines + Keyboard Lock)
-- **Chrome Side Panel Extension (`.zip`)**: `MaeBounme-Lao-OCR-v1.3.0.zip` (Lao R18 + Thai R3 + OpenThai 2.2 Detector)
+- **Android App (`.apk`)**: `MaeBounme-Lao-OCR-v1.10.0.apk` (Lao R20 + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + 🐣 Gemma word checker + Lao syllable checker + Confidence Underlines)
+- **Chrome Side Panel Extension (`.zip`)**: `MaeBounme-Lao-OCR-v1.7.0.zip` (Lao R20 + Thai R3 + OpenThai 2.2 Detector + 🐣 Gemma word checker)
 
 ---
 
 ## 🧩 Install Chrome Extension (Offline)
 
-1. Download and unzip `MaeBounme-Lao-OCR-v1.0.0.zip` (or use the `chrome-extension/` folder in this repo).
+1. Download and unzip `MaeBounme-Lao-OCR-v1.7.0.zip` (or use the `chrome-extension/` folder in this repo).
 2. Open Chrome and navigate to `chrome://extensions/`.
 3. Enable **Developer mode** (top right).
 4. Click **Load unpacked** and select the unzipped folder.

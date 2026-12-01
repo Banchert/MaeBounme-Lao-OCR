@@ -1,6 +1,6 @@
 # 📱 Mae Bounmee (Scan) — Offline Lao OCR App (Android & iOS)
 
-แอปพลิเคชันสแกนและแปลงภาพเอกสารภาษาลาว ไทย และอังกฤษ เป็นข้อความดิจิทัลแบบ **Offline 100%** ด้วยโมเดล **Round 10 PP-OCRv6 Small SVTR (`rec.onnx` 12.4 MB)** + **DB Detector (`det.onnx` 1.8 MB)** พัฒนาด้วย **React Native (Expo TypeScript)** สร้างได้ทั้ง **Android (.apk/.aab)** และ **iOS (.ipa)** จากโค้ดชุดเดียว
+แอปพลิเคชันสแกนและแปลงภาพเอกสารภาษาลาว ไทย และอังกฤษ เป็นข้อความดิจิทัลแบบ **Offline 100%** ด้วยโมเดล **Round 20 PP-OCRv6 Small SVTR (`rec.onnx` 12.4 MB)** + **DB Detector (`det.onnx` 1.8 MB)** พัฒนาด้วย **React Native (Expo TypeScript)** สร้างได้ทั้ง **Android (.apk/.aab)** และ **iOS (.ipa)** จากโค้ดชุดเดียว
 
 ## สถาปัตยกรรมที่วางไว้ครบแล้ว
 - **นำเข้าภาพ:** ถ่ายภาพ (Camera), เลือกหลายภาพจากคลัง (Gallery), นำเข้า PDF

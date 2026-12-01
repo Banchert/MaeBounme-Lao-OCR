@@ -258,21 +258,26 @@ except Exception as exc:  # the app still works without it
 # line's n-best readings are collected here, then the teacher picks among them (or keeps the OCR word).
 import threading as _threading
 _NB = _threading.local()
-_LLM = {"obj": None, "err": None}
+_LLM = {"big": None, "small": None, "err_big": None, "err_small": None}
 _LLM_LOCK = _threading.Lock()
 
 
-def _llm_corrector():
+def _llm_corrector(kind="big"):
+    """big = Gemma 4 E2B teacher (GPU ~10 GB); small = Gemma 3 270M student (ONNX, CPU, same as the apps)"""
     with _LLM_LOCK:
-        if _LLM["obj"] is None and _LLM["err"] is None:
+        if _LLM[kind] is None and _LLM["err_" + kind] is None:
             try:
-                import torch  # noqa: F401  (CUDA)
-                from lao_ocr.llm_correct import Corrector
-                _LLM["obj"] = Corrector()
+                if kind == "small":
+                    from lao_ocr.llm_correct import SmallCorrector
+                    _LLM[kind] = SmallCorrector()
+                else:
+                    import torch  # noqa: F401  (CUDA)
+                    from lao_ocr.llm_correct import Corrector
+                    _LLM[kind] = Corrector()
             except Exception as exc:  # no GPU / model missing: OCR still works without it
-                _LLM["err"] = str(exc)
-                print("Gemma corrector not loaded:", exc)
-        return _LLM["obj"]
+                _LLM["err_" + kind] = str(exc)
+                print(f"Gemma ({kind}) corrector not loaded:", exc)
+        return _LLM[kind]
 
 
 def _llm_fix_texts(texts):
@@ -281,7 +286,7 @@ def _llm_fix_texts(texts):
     _NB.store = None
     if not store:
         return {}, 0
-    cor = _llm_corrector()
+    cor = _llm_corrector(getattr(_NB, "kind", "big"))
     if cor is None:
         return {}, -1
     keys = [t for t in dict.fromkeys(texts) if t in store]
@@ -427,11 +432,17 @@ def _detector_rows(img, rectify: bool = True, clean_stamps: bool = True):
 
 
 LLM_OFF = "❌ ไม่ช่วย (OCR อย่างเดียว)"
-LLM_ON = "🤖 ให้ Gemma ช่วยตรวจคำ"
+LLM_SMALL = "🐣 Gemma เล็ก (เร็ว, ไม่ต้องใช้ GPU)"
+LLM_ON = "🤖 Gemma ใหญ่ (แม่นกว่า, ต้องมี GPU)"
+_LLM_OLD_ON = "🤖 ให้ Gemma ช่วยตรวจคำ"
 
 
 def _llm_wanted(v) -> bool:
-    return v is True or v == LLM_ON
+    return v is True or v in (LLM_ON, LLM_SMALL, _LLM_OLD_ON)
+
+
+def _llm_kind(v) -> str:
+    return "small" if v == LLM_SMALL else "big"
 
 
 def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markdown=False, rectify=True,
@@ -456,6 +467,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
     # filtered (stamps/watermarks/icons), split into multi-page columns if needed,
     # and each line goes to the recognizer ONCE.
     _NB.store = {} if (_llm_wanted(llm_fix) and use_lm) else None
+    _NB.kind = _llm_kind(llm_fix)
     llm_tag = ""
     det_rows = _detector_rows(input_image, rectify=rectify, clean_stamps=clean_stamps)
     if det_rows is not None:  # learned text detector: photos, tilt, columns, tables
@@ -485,7 +497,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
             if fix:
                 rows_cells = [[(fix.get(t, t), b) for t, b in cells] for cells in rows_cells]
                 recognized_lines = ["   ".join(t for t, _ in cells) for cells in rows_cells]
-            llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma แก้ {n_fix} คำ"
+            llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma{' เล็ก' if _NB.kind == 'small' else ''} แก้ {n_fix} คำ"
         lh = info["line_height"]
         plain_text = format_blocks_text(rows_cells, kept_blocks, line_height=lh) if rows_cells else "\n".join(recognized_lines)
         if read_watermark and info.get("watermark_mask") is not None:
@@ -535,7 +547,7 @@ def run_ocr(input_image, lang=LANG_AUTO, use_lm=True, keep_lines=False, as_markd
     if _NB.store is not None:
         fix, n_fix = _llm_fix_texts(recognized_lines)
         recognized_lines = [fix.get(t, t) for t in recognized_lines]
-        llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma แก้ {n_fix} คำ"
+        llm_tag = " | 🤖 Gemma: ใช้ไม่ได้ (โหลดโมเดลไม่สำเร็จ)" if n_fix < 0 else f" | 🤖 Gemma{' เล็ก' if _NB.kind == 'small' else ''} แก้ {n_fix} คำ"
     text = "\n".join(recognized_lines)
     bill_html = check_bill(text).to_html()
     n = len(page.lines)
@@ -901,9 +913,9 @@ with gr.Blocks(title="Lao + Thai + English OCR Studio") as demo:
                     )
                     md_input = gr.Checkbox(value=False, label="📑 อ่านเป็นตาราง / หัวข้อ (Markdown)")
                     llm_input = gr.Radio(
-                        choices=[LLM_OFF, LLM_ON], value=LLM_OFF, interactive=LAO_LM is not None,
+                        choices=[LLM_OFF, LLM_SMALL, LLM_ON], value=LLM_OFF, interactive=LAO_LM is not None,
                         label="🤖 ผู้ช่วยตรวจคำ Gemma (AI)",
-                        info="ช่วย = Gemma เลือกคำที่ถูกจากตัวเลือกของ OCR เมื่อมั่นใจ ≥ 90% (ช้าลงเล็กน้อย, ต้องมี GPU ~10 GB, ครั้งแรกโหลด ~10 วิ)",
+                        info="Gemma เลือกคำที่ถูกจากตัวเลือกของ OCR เท่านั้น และเปลี่ยนเมื่อมั่นใจมาก • เล็ก = 133 MB ใช้ CPU (ตัวเดียวกับ Extension / แอปมือถือ) • ใหญ่ = ต้องมี GPU ~10 GB, ครั้งแรกโหลด ~10 วิ",
                     )
                     with gr.Row():
                         submit_btn = gr.Button("🚀 สแกน", variant="primary", size="lg", scale=3)

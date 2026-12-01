@@ -4,3 +4,6 @@ __pycache__/
 Thumbs.db
 .venv/
 *.log
+
+# joined from chrome-extension/models/lao_gemma_small by mobile-app/scripts/join-gemma-model.js
+mobile-app/assets/models/gemma_small.onnx

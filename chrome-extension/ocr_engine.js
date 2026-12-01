@@ -69,7 +69,7 @@ function _lse10(a, b) {
   return b > -1e8 ? a + Math.log10(1 + Math.pow(10, b - a)) : a;
 }
 
-function beamDecodeCTC(probs, T, C, chars, lm, blockFn = null, alpha = 0.36, beta = 0.72, beamW = 8) {
+function beamDecodeCTC(probs, T, C, chars, lm, blockFn = null, alpha = 0.36, beta = 0.72, beamW = 8, nbest = 0) {
   let beams = new Map([["", [0.0, -1e9]]]);
   const lmScore = new Map([["", 0.0]]);
   for (let t = 0; t < T; t++) {
@@ -122,6 +122,11 @@ function beamDecodeCTC(probs, T, C, chars, lm, blockFn = null, alpha = 0.36, bet
     );
     beams = new Map(ranked.slice(0, beamW));
   }
+  if (nbest) {   // n-best readings, best first: the Gemma word checker's candidates (lao_gemma_small.js)
+    return Array.from(beams.entries())
+      .map(([pref, [pb, pnb]]) => [pref, _lse10(pb, pnb) + (lmScore.get(pref) || 0)])
+      .sort((a, b) => b[1] - a[1]).slice(0, nbest).map((x) => x[0]);
+  }
   let best = "", bestS = -1e18;
   for (const [pref, [pb, pnb]] of beams) {
     const sc = _lse10(pb, pnb) + (lmScore.get(pref) || 0);
@@ -148,6 +153,31 @@ class OfflineLaoOCR {
     this.laoLex = new Map();
     this.charLM = null;
     this.ready = false;
+    this.laoWords = [];
+    // optional small Gemma word checker (lao_gemma_small.js): loaded on first use, ~133 MB
+    this.useGemma = false;
+    this.gemma = null;
+    this.gemmaErr = null;
+    this._nb = null;
+  }
+
+  async ensureGemma(onStatus) {
+    if (this.gemma || this.gemmaErr) return this.gemma;
+    try {
+      if (onStatus) onStatus("🐣 Gemma (133 MB)...");
+      const tok = await (await fetch(chrome.runtime.getURL("models/lao_gemma_small/tokenizer.json"))).json();
+      // stored as 2 parts (GitHub's 100 MB file limit): model.onnx.0 + model.onnx.1
+      const parts = [];
+      for (const n of [0, 1]) parts.push(new Uint8Array(await (await fetch(chrome.runtime.getURL(`models/lao_gemma_small/model.onnx.${n}`))).arrayBuffer()));
+      const buf = new Uint8Array(parts[0].length + parts[1].length);
+      buf.set(parts[0], 0); buf.set(parts[1], parts[0].length);
+      const sess = await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
+      this.gemma = new LaoGemmaSmall(ort, sess, tok, this.laoWords, { yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
+    } catch (e) {
+      this.gemmaErr = String(e && e.message ? e.message : e);
+      console.warn("Gemma word checker not loaded:", e);
+    }
+    return this.gemma;
   }
 
   async init(onStatus) {
@@ -168,6 +198,7 @@ class OfflineLaoOCR {
       const words = lexObj?.w || [];
       this.laoLex = new Map();
       for (let i = 0; i < words.length; i++) this.laoLex.set(words[i], i);
+      this.laoWords = words;
     } catch (_) {
       this.laoLex = new Map();
     }
@@ -937,6 +968,13 @@ class OfflineLaoOCR {
     let text = greedy;
     if (/[\u0E80-\u0EFF]/.test(greedy) && this.charLM) {
       const beamBlock = blockFn || ((c) => this.laoIsThai[c]);
+      if (this._nb) {
+        const nb = beamDecodeCTC(probs, T, C, chars, this.charLM, beamBlock, 0.36, 0.72, 8, 6);
+        text = nb[0] || greedy;
+        const final = this.correctLaoLine(text.replace(/ໍ\u0eb2/g, "ຳ").trim());
+        this._nb.set(final, [final, ...nb.slice(1).map((x) => x.replace(/ໍ\u0eb2/g, "ຳ").trim())]);
+        return final;
+      }
       text = beamDecodeCTC(probs, T, C, chars, this.charLM, beamBlock, 0.36, 0.72, 8);
     }
     const cleaned = text.replace(/ໍ\u0eb2/g, "ຳ").trim();
@@ -1220,6 +1258,9 @@ class OfflineLaoOCR {
       await this.ensureThaiModel(onStatus);
     }
 
+    this._nb = null;
+    if (this.useGemma && effectiveMode !== "thai" && this.charLM && await this.ensureGemma(onStatus)) this._nb = new Map();
+
     const items = [];
     let confSum = 0;
     let doneBoxes = 0;
@@ -1241,10 +1282,24 @@ class OfflineLaoOCR {
       if (shouldCancel && shouldCancel()) break;
     }
 
+    let gemmaChanges = null;
+    if (this._nb && items.length && !(shouldCancel && shouldCancel())) {
+      const keys = [...new Set(items.map((it) => it.text))].filter((k) => this._nb.has(k));
+      const res = await this.gemma.correct(keys.map((k) => this._nb.get(k)), (d, n) => {
+        if (onStatus) onStatus(`🐣 Gemma ${d}/${n}`);
+      });
+      const fix = new Map();
+      keys.forEach((k, i) => { if (res.lines[i] !== k) fix.set(k, res.lines[i]); });
+      for (const it of items) if (fix.has(it.text)) it.text = fix.get(it.text);
+      gemmaChanges = res.changes.length;
+    }
+    this._nb = null;
+
     const text = this.formatLayout(items, workCanvas.width, layoutMode);
     return {
       text,
       items,
+      gemmaChanges,
       detectedLang,
       pageW: workCanvas.width,
       lineCount: text ? text.split("\n").filter((l) => l.trim()).length : 0,
