@@ -12,6 +12,9 @@ import { Buffer } from "buffer";
 import { beamDecodeCTC, beamDecodeNBest, CompactCharLM } from "./charLm";
 // Optional small Gemma word checker (JS port shared with the Chrome extension: lao_gemma_small.js)
 const { LaoGemmaSmall } = require("./laoGemmaSmall.js");
+import { GEMMA_ASSETS } from "./gemmaAssets";
+/** false in the light app (built with APP_VARIANT=lite) */
+export const GEMMA_AVAILABLE = GEMMA_ASSETS !== null;
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const jpeg = require("jpeg-js");
@@ -303,10 +306,11 @@ class MobileLaoOcrEngine {
     if (this.gemma || this.gemmaErr) return this.gemma;
     try {
       const ort = require("onnxruntime-react-native");
-      const asset = Asset.fromModule(require("../../assets/models/gemma_small.onnx"));
+      if (!GEMMA_ASSETS) throw new Error("light app: no Gemma");
+      const asset = Asset.fromModule(GEMMA_ASSETS.model);
       await asset.downloadAsync();
       const sess = await ort.InferenceSession.create(asset.localUri!);
-      const tok = require("../../assets/models/gemma_small_tokenizer.json");
+      const tok = GEMMA_ASSETS.tokenizer;
       this.gemma = new LaoGemmaSmall(ort, sess, tok, laoLexiconData.w || [],
         { yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
     } catch (e: any) {

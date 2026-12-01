@@ -35,13 +35,16 @@
 - **Gemma word checker in every app** ("🐣 Gemma" switch, off by default): a small Gemma 3 270M model we trained for this one job (distilled from a larger Gemma used only during training), vocabulary cut to the 24,749 tokens Lao OCR needs, int8 ONNX (133 MB, `chrome-extension/models/lao_gemma_small/`, stored as 2 parts because of GitHub's 100 MB file limit). Runs fully offline on CPU in the web app, the Chrome extension (WASM, ~0.25 s per checked line) and the mobile app. It changes a word only when ≥ 95% sure (held-out: 24–30% of fixable errors fixed, 0.7% of correct words changed), so on clean pages it usually changes nothing.
   - Shared JS code: `chrome-extension/lao_gemma_small.js` (= `mobile-app/src/services/laoGemmaSmall.js`); Python: `webapp/lao_ocr/llm_correct.py` `SmallCorrector`, export script `webapp/lao_ocr/llm_export.py`.
   - Building the Android app from source: `npm install` joins the model into `mobile-app/assets/models/gemma_small.onnx` (`scripts/join-gemma-model.js`).
+  - Two mobile builds from one code base: `eas build --profile preview` (with Gemma) and `eas build --profile preview-lite` (light, `APP_VARIANT=lite` makes `metro.config.js` leave the model out and hide the switch).
 
 ---
 
 ## 📦 Downloads (Releases)
 
 Check the **[Releases](https://github.com/Banchert/MaeBounme-Lao-OCR/releases)** page to download ready-to-use packages:
-- **Android App (`.apk`)**: `MaeBounme-Lao-OCR-v1.10.0.apk` (Lao R20 + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + 🐣 Gemma word checker + Lao syllable checker + Confidence Underlines)
+- **Android App (`.apk`)** — two versions of the same app (installing one replaces the other):
+  - `MaeBounme-Lao-OCR-v1.10.0-lite.apk` — **light**: OCR only, small download (Lao R20 + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + Lao syllable checker + Confidence Underlines)
+  - `MaeBounme-Lao-OCR-v1.10.0-gemma.apk` — **with Gemma**: the same + the 🐣 Gemma word checker (+133 MB, offline)
 - **Chrome Side Panel Extension (`.zip`)**: `MaeBounme-Lao-OCR-v1.7.0.zip` (Lao R20 + Thai R3 + OpenThai 2.2 Detector + 🐣 Gemma word checker)
 
 ---

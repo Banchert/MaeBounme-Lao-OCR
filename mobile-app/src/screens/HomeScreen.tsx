@@ -14,7 +14,7 @@ import {
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { TRANSLATIONS, UiLang } from "../i18n/translations";
-import { mobileOcr, OcrModelMode, OutputFormatMode } from "../services/ocrEngine";
+import { mobileOcr, OcrModelMode, OutputFormatMode, GEMMA_AVAILABLE } from "../services/ocrEngine";
 import { DONATE_INFO } from "../services/monetization";
 
 interface Props {
@@ -104,7 +104,7 @@ export default function HomeScreen({ uiLang, setUiLang, onResult }: Props) {
     if (!images.length || busy) return;
     setBusy(true);
     try {
-      const res = await mobileOcr.scanImages(images, rotations, modelMode, outputFormat, gemmaMode === "on");
+      const res = await mobileOcr.scanImages(images, rotations, modelMode, outputFormat, GEMMA_AVAILABLE && gemmaMode === "on");
       onResult(res.text, res.ms, res.avgConf, res.lineCount, images, rotations, res.lowConfWords || {});
     } catch (e: any) {
       Alert.alert("OCR Error", e?.message || "Scan failed");
@@ -236,12 +236,12 @@ export default function HomeScreen({ uiLang, setUiLang, onResult }: Props) {
             value={outputFormat}
             onChange={setOutputFormat}
           />
-          <Seg<"off" | "on">
+          {GEMMA_AVAILABLE && <Seg<"off" | "on">
             items={[["off", t.gemmaOff], ["on", t.gemmaOn]]}
             value={gemmaMode}
             onChange={setGemmaMode}
-          />
-          {gemmaMode === "on" && <Text style={styles.footNote}>{t.gemmaHint}</Text>}
+          />}
+          {GEMMA_AVAILABLE && gemmaMode === "on" && <Text style={styles.footNote}>{t.gemmaHint}</Text>}
         </View>
 
         <Text style={styles.footNote}>{t.freeBanner}</Text>

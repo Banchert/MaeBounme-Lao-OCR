@@ -18,6 +18,25 @@
       "ios": {
         "simulator": false
       }
+    },
+    "preview-lite": {
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "APP_VARIANT": "lite"
+      }
+    },
+    "production-lite": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "ios": {
+        "simulator": false
+      },
+      "env": {
+        "APP_VARIANT": "lite"
+      }
     }
   }
 }
