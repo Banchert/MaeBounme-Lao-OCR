@@ -284,6 +284,8 @@ interface DetectedLine {
   /** Smoothed per-column top/bottom Y in image coordinates for wavy/tilted line dewarping */
   colTop?: Float32Array;
   colBot?: Float32Array;
+  /** centre line of the detector component: [centre x, centre y, slope dy/dx, text height] (row ordering) */
+  mid?: [number, number, number, number];
 }
 
 class MobileLaoOcrEngine {
@@ -625,6 +627,18 @@ class MobileLaoOcrEngine {
         const bh = (maxY - minY + 1) * sy;
         if (bw < 8 || bh < 6) continue;
 
+        // least-squares centre line of the component (image coords): its tilt drives the row ordering
+        let mx = 0, my = 0;
+        for (let k = 0; k < cnt; k++) { const p = compPts[k]; const py = (p / mapW) | 0; mx += p - py * mapW; my += py; }
+        mx /= cnt; my /= cnt;
+        let vxx = 0, vxy = 0;
+        for (let k = 0; k < cnt; k++) {
+          const p = compPts[k]; const py = (p / mapW) | 0; const dx = p - py * mapW - mx;
+          vxx += dx * dx; vxy += dx * (py - my);
+        }
+        const slope = spanW >= 4 && vxx > 0 ? (vxy / vxx) * (sy / sx) : 0;
+        let textH = bh;
+
         // Build per-column Y-mid & local height profile to dewarp tilted / curved / wavy lines
         let colTop: Float32Array | undefined;
         let colBot: Float32Array | undefined;
@@ -653,6 +667,7 @@ class MobileLaoOcrEngine {
           }
           heights.sort((a, b) => a - b);
           const medH = heights.length ? heights[Math.floor(heights.length * 0.65)] : bh;
+          textH = medH;
           // Generous vertical padding so Lao tall stems (ປ ຝ ຟ ໂ ໃ ໄ), stacked top marks, and bottom ຸ ູ ຼ are NEVER clipped
           const padTop = Math.max(8, medH * 0.56);
           const padBot = Math.max(7, medH * 0.48);
@@ -695,7 +710,8 @@ class MobileLaoOcrEngine {
           ],
           core: [minX * sx, minY * sy, (maxX + 1) * sx, (maxY + 1) * sy],
           colTop,
-          colBot
+          colBot,
+          mid: [(mx + 0.5) * sx, (my + 0.5) * sy, slope, Math.max(4, Math.min(textH, bh))]
         });
       }
     }
@@ -706,24 +722,48 @@ class MobileLaoOcrEngine {
     // web app (_expand_quad_ink_aware) and the Chrome extension (refineBoxesInkAware). Without it the fixed
     // padding cut stacked marks off: ໃຫ້ -> ໃຫ, ທຸກ -> ທກ, and the Gemma checker had no reading with them.
     this.refineLinesInkAware(img, lines);
-    // Sort top-to-bottom, tilt-aware row grouping (compare with rightmost box in row)
-    lines.sort((a, b) => (a.box[1] + a.box[3]) / 2 - (b.box[1] + b.box[3]) / 2);
-    const rows: DetectedLine[][] = [];
-    for (const ln of lines) {
-      let placed = false;
-      for (const r of rows) {
-        const ref = r[r.length - 1].box;
-        const ov = Math.min(ref[3], ln.box[3]) - Math.max(ref[1], ln.box[1]);
-        const minH = Math.min(ref[3] - ref[1], ln.box[3] - ln.box[1]);
-        if (ov > 0.42 * minH) {
-          r.push(ln);
-          r.sort((a, b) => a.box[0] - b.box[0]);
-          placed = true;
-          break;
-        }
-      }
-      if (!placed) rows.push([ln]);
+    // Reading order on a tilted photo: comparing box heights mixed pieces of neighbouring lines into one row
+    // (a 4 degree tilt turned 31 lines into 16 "rows", text came out swapped). Measure the page tilt from the
+    // long lines, then order and group by each line's centre line projected onto that tilt.
+    const mids = lines.map((l) => {
+      if (l.mid) return l.mid;
+      const c = l.core || l.box;
+      return [(c[0] + c[2]) / 2, (c[1] + c[3]) / 2, 0, Math.max(4, c[3] - c[1])] as [number, number, number, number];
+    });
+    const longs = lines
+      .map((l, i) => ({ w: (l.core || l.box)[2] - (l.core || l.box)[0], s: mids[i][2], h: mids[i][3] }))
+      .filter((o) => o.w >= 4 * o.h)
+      .sort((a, b) => a.s - b.s);
+    let skew = 0;
+    if (longs.length) {
+      const tot = longs.reduce((a, o) => a + o.w, 0);
+      let acc = 0;
+      for (const o of longs) { acc += o.w; if (acc >= tot / 2) { skew = o.s; break; } }
+      skew = Math.max(-0.35, Math.min(0.35, skew));
     }
+    const cx0 = img.width / 2;
+    const key = lines.map((_, i) => mids[i][1] - skew * (mids[i][0] - cx0));
+    const idx = lines.map((_, i) => i).sort((a, b) => key[a] - key[b]);
+    const rowsI: number[][] = [];
+    for (const i of idx) {
+      let placed = false;
+      // only the last few rows can hold this line (sorted by projected centre)
+      for (let r = rowsI.length - 1; r >= Math.max(0, rowsI.length - 3); r--) {
+        const j = rowsI[r][rowsI[r].length - 1];
+        const th = Math.min(mids[i][3], mids[j][3]);
+        const d = Math.abs(key[i] - key[j]);
+        // side-by-side cells (title | document number) may sit a little higher or lower than each other;
+        // pieces stacked above one another are never one row
+        const ci = lines[i].core || lines[i].box;
+        const sideBySide = rowsI[r].every((k) => {
+          const ck = lines[k].core || lines[k].box;
+          return Math.min(ci[2], ck[2]) - Math.max(ci[0], ck[0]) < 0.2 * Math.min(ci[2] - ci[0], ck[2] - ck[0]);
+        });
+        if (d < 0.5 * th || (sideBySide && d < 0.95 * Math.max(mids[i][3], mids[j][3]))) { rowsI[r].push(i); placed = true; break; }
+      }
+      if (!placed) rowsI.push([i]);
+    }
+    const rows: DetectedLine[][] = rowsI.map((r) => r.map((i) => lines[i]));
     const ordered: DetectedLine[] = [];
     rows.forEach((r, ri) => {
       r.sort((a, b) => a.box[0] - b.box[0]);
