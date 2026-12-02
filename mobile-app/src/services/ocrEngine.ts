@@ -312,7 +312,8 @@ class MobileLaoOcrEngine {
       const sess = await ort.InferenceSession.create(asset.localUri!);
       const tok = GEMMA_ASSETS.tokenizer;
       this.gemma = new LaoGemmaSmall(ort, sess, tok, laoLexiconData.w || [],
-        { yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
+        // gate 0.90 (tokenizer default 0.95): on the A4 sweep +4.6 pts of fixable errors fixed for +0.4 pts harmed
+        { gate: 0.9, yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
     } catch (e: any) {
       this.gemmaErr = String(e?.message || e);
       console.warn("Gemma word checker not loaded:", e);
@@ -660,6 +661,7 @@ class MobileLaoOcrEngine {
           const win = Math.max(2, Math.min(12, Math.floor(spanW / 8)));
           colTop = new Float32Array(spanW);
           colBot = new Float32Array(spanW);
+          let midLo = 1e9, midHi = -1e9;
           for (let c = 0; c < spanW; c++) {
             let sumMid = 0, n = 0;
             const lo = Math.max(0, c - win);
@@ -669,12 +671,19 @@ class MobileLaoOcrEngine {
               n++;
             }
             const mid = sumMid / Math.max(1, n);
+            if (mid < midLo) midLo = mid;
+            if (mid > midHi) midHi = mid;
             colTop[c] = Math.max(0, mid - medH * 0.5 - padTop);
             colBot[c] = Math.min(img.height, mid + medH * 0.5 + padBot);
           }
+          // Follow the centre line only when the line really is tilted / curved. On a straight line the
+          // per-column profile just wobbles with the letters (ໃ ໂ stems, ່ ້ marks, ຸ ູ) and squeezes them
+          // out of the crop (ຊ້າ -> ຊາ); the straight box keeps every mark.
+          if (midHi - midLo < 0.35 * medH) { colTop = undefined; colBot = undefined; }
         }
 
-        const padX = Math.max(6, bh * 0.38);
+        // the DB map is a shrunk core of the text: first / last letters need ~0.8 line height of margin
+        const padX = Math.max(8, bh * 0.8);
         const padTopBox = Math.max(8, bh * 0.56);
         const padBotBox = Math.max(7, bh * 0.48);
         lines.push({
@@ -693,6 +702,10 @@ class MobileLaoOcrEngine {
 
     if (!lines.length) return [{ box: [0, 0, img.width, img.height] }];
     lines = this.dropFaintLines(img, this.mergeOrphanMarks(lines));
+    // grow every box to the real ink above / below it (tone marks ່ ້, top vowels, ຸ ູ ຼ) - same rule as the
+    // web app (_expand_quad_ink_aware) and the Chrome extension (refineBoxesInkAware). Without it the fixed
+    // padding cut stacked marks off: ໃຫ້ -> ໃຫ, ທຸກ -> ທກ, and the Gemma checker had no reading with them.
+    this.refineLinesInkAware(img, lines);
     // Sort top-to-bottom, tilt-aware row grouping (compare with rightmost box in row)
     lines.sort((a, b) => (a.box[1] + a.box[3]) / 2 - (b.box[1] + b.box[3]) / 2);
     const rows: DetectedLine[][] = [];
@@ -768,6 +781,75 @@ class MobileLaoOcrEngine {
       best.colBot = undefined;
     }
     return [...big, ...kept];
+  }
+
+  /**
+   * Ink-aware, neighbour-clamped vertical box refinement (port of the Chrome extension's refineBoxesInkAware):
+   * 1) the box may grow up / down only to the midpoint between its core and the nearest overlapping line;
+   * 2) inside that band it walks from the core over rows that contain ink (gaps up to 0.55 x core height, so a
+   *    floating tone mark is reached) and wraps it with a small margin, never less than a safe minimum margin.
+   */
+  private refineLinesInkAware(img: RawRGBA, lines: DetectedLine[]): void {
+    const { width: W, height: H, data } = img;
+    const lum = (x: number, y: number) => { const p = (y * W + x) * 4; return 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]; };
+    const cores = lines.map((l) => l.core || l.box);
+    const out = lines.map((l, i) => {
+      const b = l.box, c = cores[i];
+      const coreY1 = c[1], coreY2 = c[3];
+      const coreH = Math.max(6, coreY2 - coreY1);
+      const x1 = Math.max(0, Math.floor(b[0])), x2 = Math.min(W, Math.ceil(b[2]));
+      if (x2 - x1 < 6) return null;
+      let ceilY = Math.max(0, coreY1 - coreH * 0.95);
+      let floorY = Math.min(H, coreY2 + coreH * 0.8);
+      for (let j = 0; j < lines.length; j++) {
+        if (j === i) continue;
+        const o = cores[j], ob = lines[j].box;
+        const ovX = Math.min(b[2], ob[2]) - Math.max(b[0], ob[0]);
+        if (ovX < 0.2 * Math.min(b[2] - b[0], ob[2] - ob[0])) continue;
+        if (o[3] <= coreY1 + 0.15 * coreH) ceilY = Math.max(ceilY, 0.5 * (o[3] + coreY1));
+        else if (o[1] >= coreY2 - 0.15 * coreH) floorY = Math.min(floorY, 0.5 * (coreY2 + o[1]));
+      }
+      const ry1 = Math.max(0, Math.floor(ceilY)), ry2 = Math.min(H, Math.ceil(floorY)), rh = ry2 - ry1;
+      if (rh < 6) return null;
+      let sum = 0, mn = 255, mx = 0, n = 0;
+      const sx = Math.max(1, Math.floor((x2 - x1) / 120)), sy = Math.max(1, Math.floor(rh / 30));
+      for (let y = ry1; y < ry2; y += sy) for (let x = x1; x < x2; x += sx) { const v = lum(x, y); sum += v; if (v < mn) mn = v; if (v > mx) mx = v; n++; }
+      const light = (n ? sum / n : 240) >= 127;
+      const bg = light ? Math.min(255, mx - 4) : Math.max(0, mn + 4);
+      const thr = Math.max(20, 0.16 * Math.abs(bg - (light ? mn : mx)));
+      const rowInk = new Uint8Array(rh);
+      for (let r = 0; r < rh; r++) for (let x = x1; x < x2; x++) if (Math.abs(lum(x, ry1 + r) - bg) > thr) { rowInk[r] = 1; break; }
+      const topRel = Math.max(0, Math.min(rh - 1, Math.floor(coreY1 - ry1)));
+      const botRel = Math.max(0, Math.min(rh - 1, Math.ceil(coreY2 - ry1)));
+      const maxGap = Math.max(5, Math.round(0.55 * coreH));
+      let snapTop = topRel, snapBot = botRel, gap = 0;
+      for (let r = topRel; r >= 0; r--) { if (rowInk[r]) { snapTop = r; gap = 0; } else if (++gap > maxGap) break; }
+      gap = 0;
+      for (let r = botRel; r < rh; r++) { if (rowInk[r]) { snapBot = r; gap = 0; } else if (++gap > maxGap) break; }
+      const breath = Math.max(3.5, 0.14 * coreH);
+      const safeY1 = Math.max(ceilY, coreY1 - coreH * 0.62);
+      const safeY2 = Math.min(floorY, coreY2 + coreH * 0.45);
+      const y1 = Math.max(ceilY, Math.min(safeY1, ry1 + snapTop - breath));
+      const y2 = Math.min(floorY, Math.max(safeY2, ry1 + snapBot + 1 + breath));
+      return y2 - y1 >= 6 ? [y1, y2] : null;
+    });
+    // apply after all lines are measured (a grown box must not change its neighbours' clamps)
+    lines.forEach((l, i) => {
+      const r = out[i];
+      if (!r) return;
+      // grow only: the fixed padding already overlaps tight neighbours on purpose, and clamping it to the
+      // midpoint between two shrunk DB cores cut the marks of closely spaced lines (A4 scans got worse)
+      const dTop = Math.min(0, r[0] - l.box[1]), dBot = Math.max(0, r[1] - l.box[3]);
+      if (!dTop && !dBot) return;
+      l.box[1] = Math.floor(l.box[1] + dTop);
+      l.box[3] = Math.ceil(l.box[3] + dBot);
+      if (l.colTop && l.colBot) {
+        for (let c = 0; c < l.colTop.length; c++) {
+          l.colTop[c] = Math.max(0, Math.min(H - 2, l.colTop[c] + dTop));
+          l.colBot[c] = Math.min(H, Math.max(l.colTop[c] + 4, l.colBot[c] + dBot));
+        }
+      }
+    });
   }
 
   /**

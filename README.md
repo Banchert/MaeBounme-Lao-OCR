@@ -28,10 +28,11 @@
 - **💡 Built-in Lao Lexicon & Word Suggestions** — Offline Lao vocabulary post-correction and tap-to-fix word suggestions.
 - **📑 Side-by-Side Comparison & Export** — Compare original document alongside OCR output, color-coded proofreading, 1-tap copy, and free `.txt` / `.md` / Word (`.docx`) export.
 - **🕊️ Free Forever** — Zero ads, zero subscriptions, zero page limits.
-- **🐣 Optional Gemma AI Word Checker (Web App, Chrome Extension, Android/iOS app — new)** — An on/off choice next to the Scan button. When on, our own small Lao-trained Gemma model (133 MB, runs offline on the device's CPU, no GPU needed) picks the right word among the OCR's own alternatives (it can never invent text) and only changes a word when it is ≥ 95% sure.
+- **🐣 Optional Gemma AI Word Checker (Web App, Chrome Extension, Android/iOS app — new)** — An on/off choice next to the Scan button. When on, our own small Lao-trained Gemma model (133 MB, runs offline on the device's CPU, no GPU needed) picks the right word among the OCR's own alternatives (it can never invent text) and only changes a word when it is sure enough (≥ 95% in the web app and Chrome extension, ≥ 90% in the Android app).
 
 ### 🆕 What's new (December 2026)
-- **Lao Round 20 recognizer** (web app, Chrome extension v1.7.0, Android app v1.10.0, `models/rec.onnx`): trained on full document pages with all 343 Lao fonts. Accuracy per character: Lao books 99.99% • government PDFs 99.94% • real documents 99.4% • special terms 99.0% • unseen fonts 95.2%.
+- **Android app v1.10.1** — keeps tone marks and upper/lower vowels (ໃຫ້, ທຸກ, ວ່າ, ຕ້ອງ were read as ໃຫ, ທກ, ວາ, ຕອງ): each text line's box now grows to the real ink above and below it, the same rule as the web app and the Chrome extension. On 30 test A4 pages: character error 9.47% → 8.70%, mark errors 4.70% → 2.47%. The Gemma checker in the app now changes a word at ≥ 90% sure (was 95%), so it fixes more words.
+- **Lao Round 20 recognizer** (web app, Chrome extension v1.7.0, Android app v1.10.1, `models/rec.onnx`): trained on full document pages with all 343 Lao fonts. Accuracy per character: Lao books 99.99% • government PDFs 99.94% • real documents 99.4% • special terms 99.0% • unseen fonts 95.2%.
 - **Gemma word checker in every app** ("🐣 Gemma" switch, off by default): a small Gemma 3 270M model we trained for this one job (distilled from a larger Gemma used only during training), vocabulary cut to the 24,749 tokens Lao OCR needs, int8 ONNX (133 MB, `chrome-extension/models/lao_gemma_small/`, stored as 2 parts because of GitHub's 100 MB file limit). Runs fully offline on CPU in the web app, the Chrome extension (WASM, ~0.25 s per checked line) and the mobile app. It changes a word only when ≥ 95% sure (held-out: 24–30% of fixable errors fixed, 0.7% of correct words changed), so on clean pages it usually changes nothing.
   - Shared JS code: `chrome-extension/lao_gemma_small.js` (= `mobile-app/src/services/laoGemmaSmall.js`); Python: `webapp/lao_ocr/llm_correct.py` `SmallCorrector`, export script `webapp/lao_ocr/llm_export.py`.
   - Building the Android app from source: `npm install` joins the model into `mobile-app/assets/models/gemma_small.onnx` (`scripts/join-gemma-model.js`).
@@ -43,8 +44,8 @@
 
 Check the **[Releases](https://github.com/Banchert/MaeBounme-Lao-OCR/releases)** page to download ready-to-use packages:
 - **Android App (`.apk`)** — two versions of the same app (installing one replaces the other):
-  - `MaeBounme-Lao-OCR-v1.10.0-lite.apk` — **light**: OCR only, small download (Lao R20 + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + Lao syllable checker + Confidence Underlines)
-  - `MaeBounme-Lao-OCR-v1.10.0-gemma.apk` — **with Gemma**: the same + the 🐣 Gemma word checker (+133 MB, offline)
+  - `MaeBounme-Lao-OCR-v1.10.1-lite.apk` — **light**: OCR only, small download (Lao R20 + Thai R3 All-1,256-Fonts 99.5% + OpenThai 2.2 Detector + Lao syllable checker + Confidence Underlines)
+  - `MaeBounme-Lao-OCR-v1.10.1-gemma.apk` — **with Gemma**: the same + the 🐣 Gemma word checker (+133 MB, offline)
 - **Chrome Side Panel Extension (`.zip`)**: `MaeBounme-Lao-OCR-v1.7.0.zip` (Lao R20 + Thai R3 + OpenThai 2.2 Detector + 🐣 Gemma word checker)
 
 ---
